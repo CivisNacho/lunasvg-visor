@@ -214,7 +214,7 @@ static bool matchPseudoClassSelector(const PseudoClassSelector& selector, const 
         while(sibling) {
             if(sibling->id() == element->id())
                 return false;
-            sibling = element->previousElement();
+            sibling = sibling->previousElement();
         }
 
         return true;
@@ -225,7 +225,7 @@ static bool matchPseudoClassSelector(const PseudoClassSelector& selector, const 
         while(sibling) {
             if(sibling->id() == element->id())
                 return false;
-            sibling = element->nextElement();
+            sibling = sibling->nextElement();
         }
 
         return true;
@@ -766,7 +766,6 @@ bool Document::parse(const char* data, size_t length)
                 auto n = input.find("-->");
                 if(n == std::string_view::npos)
                     return false;
-                handleText(input.substr(0, n), false);
                 input.remove_prefix(n + 3);
                 continue;
             }
