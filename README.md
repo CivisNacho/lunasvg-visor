@@ -1,7 +1,7 @@
 # lunasvg-visor
 
 A fork of **[LunaSVG](https://github.com/sammycage/lunasvg)** 3.5.0, by [Samuel Ugochukwu](https://github.com/sammycage),
-with what an image viewer needs to open any SVG. It is the SVG engine of Visor, an image viewer for Windows.
+with what an image viewer needs to open any SVG. It is the SVG engine of [Visor](https://github.com/CivisNacho/Visor-Imagen), an image viewer for Windows.
 
 > [!NOTE]
 > This is not the official project. For the original library go to
