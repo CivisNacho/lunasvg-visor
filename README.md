@@ -1,15 +1,52 @@
-[![Actions](https://github.com/sammycage/lunasvg/actions/workflows/main.yml/badge.svg)](https://github.com/sammycage/lunasvg/actions)
-[![License](https://img.shields.io/github/license/sammycage/lunasvg)](https://github.com/sammycage/lunasvg/blob/master/LICENSE)
-[![Releases](https://img.shields.io/github/v/release/sammycage/lunasvg)](https://github.com/sammycage/lunasvg/releases)
-[![Donate](https://img.shields.io/badge/Donate-PayPal-blue.svg)](https://www.paypal.me/sammycage)
+# lunasvg-visor
 
-> Interested in HTML rendering? Explore a related library, [PlutoBook](https://github.com/plutoprint/plutobook), built for paged HTML rendering.
+A fork of **[LunaSVG](https://github.com/sammycage/lunasvg)** 3.5.0, by [Samuel Ugochukwu](https://github.com/sammycage),
+with what an image viewer needs to open any SVG. It is the SVG engine of Visor, an image viewer for Windows.
 
-# LunaSVG
+> [!NOTE]
+> This is not the official project. For the original library go to
+> [sammycage/lunasvg](https://github.com/sammycage/lunasvg), and please support its author there. Report here, not there,
+> what fails in this fork.
 
-LunaSVG is an SVG rendering library in C++, designed to be lightweight and portable, offering efficient rendering and manipulation of Scalable Vector Graphics (SVG) files.
+## What it adds
 
-## Basic Usage
+- **Filters:** all the `<filter>` primitives and the CSS filter functions. They started from
+  [pull request #263](https://github.com/sammycage/lunasvg/pull/263), by [Randalphwa](https://github.com/Randalphwa), with
+  the pixel maths rewritten.
+- **Text:** Arabic, Hebrew, Indic scripts and color emoji, with HarfBuzz and SheenBidi; embedded fonts, vertical text, text
+  on a path, OpenType features, shadows and decorations.
+- **Animations:** SMIL and CSS, also the ones that start with a click.
+- **CSS:** `transform`, `mix-blend-mode`, `clip-path` shapes, gradient masks, variables, `calc()`, nesting, media queries,
+  modern color functions, and light and dark colors.
+- **Embedded HTML:** the paragraphs, lists, tables and simple boxes that Mermaid, draw.io and Figma write inside
+  `<foreignObject>`. It is not an HTML engine: no forms, scrollbars, grid, floats, columns or MathML.
+- **Others:** `<switch>`, entities, SVG inside SVG, `context-fill`, `vector-effect`, font and viewport units.
+- **Untrusted files:** nothing outside the document is read, and work is bounded for hostile files.
+
+Scripts and external files are not supported on purpose.
+
+## Differences in use
+
+- It needs [HarfBuzz](https://github.com/harfbuzz/harfbuzz) and [SheenBidi](https://github.com/Tehreer/SheenBidi).
+- It uses the PlutoVG in `plutovg/`, which is modified: the official one is not enough.
+- As in LunaSVG 3.5.0, documents have to be UTF-8 without a byte order mark. Visor converts the others, and unpacks
+  `.svgz`, before it calls the library.
+- Only CMake is supported; the Meson files were removed.
+- It is only built and tested on Windows with Visual Studio 2022 or later. WOFF and WOFF2 fonts are unpacked by Windows, so
+  elsewhere they are not used.
+
+## Building
+
+With [vcpkg](https://github.com/microsoft/vcpkg), which brings the two libraries:
+
+```bash
+cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
+cmake --build build --config Release
+```
+
+## Usage
+
+The API is that of [LunaSVG](https://github.com/sammycage/lunasvg#readme), plus some functions:
 
 ```cpp
 #include <lunasvg.h>
@@ -18,274 +55,21 @@ using namespace lunasvg;
 
 int main()
 {
-    auto document = Document::loadFromFile("tiger.svg");
+    auto document = Document::loadFromFile("drawing.svg");
     if(document == nullptr)
         return -1;
-    auto bitmap = document->renderToBitmap();
-    if(bitmap.isNull())
-        return -1;
-    bitmap.writeToPng("tiger.png");
-    return 0;
-}
-
-```
-
-![tiger.png](https://github.com/user-attachments/assets/b87bbf92-6dd1-4b29-a890-99cfffce66b8)
-
----
-
-## Dynamic Styling
-
-```cpp
-#include <lunasvg.h>
-
-using namespace lunasvg;
-
-static const char kLandspaceContent[] = R"SVG(
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">
-  <!-- Background (Sky) -->
-  <rect width="800" height="600" class="sky"/>
-
-  <!-- Sun -->
-  <circle cx="650" cy="150" r="80" class="sun" />
-
-  <!-- Clouds -->
-  <ellipse cx="200" cy="150" rx="100" ry="40" class="cloud" />
-  <ellipse cx="250" cy="200" rx="120" ry="50" class="cloud" />
-  <ellipse cx="500" cy="80" rx="150" ry="60" class="cloud" />
-  <ellipse cx="550" cy="120" rx="120" ry="50" class="cloud" />
-
-  <!-- Mountains -->
-  <polygon points="0,450 200,200 400,450" class="mountain" />
-  <polygon points="200,450 400,100 600,450" class="mountain" />
-  <polygon points="400,450 600,250 800,450" class="mountain" />
-
-  <!-- Foreground (Ground) -->
-  <rect y="450" width="800" height="150" class="ground" />
-</svg>
-)SVG";
-
-static const char kSummerStyle[] = R"CSS(
-.sky { fill: #4A90E2; }
-.sun { fill: #FF7F00; }
-.mountain { fill: #2E3A59; }
-.cloud { fill: #FFFFFF; opacity: 0.8; }
-.ground { fill: #2E8B57; }
-)CSS";
-
-static const char kWinterStyle[] = R"CSS(
-.sky { fill: #87CEEB; }
-.sun { fill: #ADD8E6; }
-.mountain { fill: #2F4F4F; }
-.cloud { fill: #FFFFFF; opacity: 0.8; }
-.ground { fill: #FFFAFA; }
-)CSS";
-
-int main()
-{
-    auto document = Document::loadFromData(kLandspaceContent);
-
-    document->applyStyleSheet(kSummerStyle);
-    document->renderToBitmap().writeToPng("summer.png");
-
-    document->applyStyleSheet(kWinterStyle);
-    document->renderToBitmap().writeToPng("winter.png");
+    if(document->isAnimated())
+        document->setTime(1.5); // seconds
+    document->renderToBitmap().writeToPng("drawing.png");
     return 0;
 }
 ```
 
-| `summer.png` | `winter.png` |
-| --- | --- |
-| ![summer.png](https://github.com/user-attachments/assets/c7f16780-23f8-4acd-906a-2242f2d0d33b) | ![winter.png](https://github.com/user-attachments/assets/fdd65288-11c7-4e16-bb5a-2bf28de57145) |
-
----
-
-## Hit Testing
-
-This example demonstrates SVG element hit testing using `elementFromPoint(x, y)` in LunaSVG. It loads an SVG containing three shapes, performs point-based hit detection, and applies a skew transform with a black stroke to each matched element. The results are saved as `original.png` and `modified.png` for visual comparison.
-
-```cpp
-#include <lunasvg.h>
-
-#include <utility>
-#include <iostream>
-
-using namespace lunasvg;
-
-static const char kSVGContent[] = R"SVG(
-<svg width="400" height="200" xmlns="http://www.w3.org/2000/svg">
-  <rect id="red-rect" x="20" y="20" width="100" height="100" fill="red"/>
-  <circle id="blue-circle" cx="200" cy="70" r="50" fill="blue"/>
-  <rect id="green-rect" x="300" y="30" width="70" height="130" fill="green"/>
-</svg>
-)SVG";
-
-int main()
-{
-    auto document = Document::loadFromData(kSVGContent);
-
-    document->renderToBitmap().writeToPng("original.png");
-
-    const std::pair<float, float> points[] = {
-        {30,  30}, // inside red-rect
-        {200, 70}, // center of blue-circle
-        {310, 50}, // inside green-rect
-        {0,    0}, // outside all shapes
-    };
-
-    for(const auto& [x, y] : points) {
-        if(auto element = document->elementFromPoint(x, y)) {
-            std::cout << "Element at (" << x << ", " << y << "): " << element.getAttribute("id") << "\n";
-
-            element.setAttribute("stroke", "black");
-            element.setAttribute("stroke-width", "3");
-            element.setAttribute("transform", "skewX(9)");
-        } else {
-            std::cout << "No element found at (" << x << ", " << y << ")\n";
-        }
-    }
-
-    document->renderToBitmap().writeToPng("modified.png");
-    return 0;
-}
-```
-
-| `original.png` | `modified.png` |
-| --- | --- |
-| ![original.png](https://github.com/user-attachments/assets/bbffbd84-6311-484b-bfe3-219d7aec055b) | ![modified.png](https://github.com/user-attachments/assets/a7f6e502-a64f-48d5-8a01-901ad15b108b) |
-
-```log
-Element at (30, 30): red-rect
-Element at (200, 70): blue-circle
-Element at (310, 50): green-rect
-No element found at (0, 0)
-```
-
-## Features
-
-LunaSVG supports nearly all graphical features outlined in the SVG 1.1 and SVG 1.2 Tiny specifications. The primary exceptions are animation, filters, and scripts. As LunaSVG is designed for static rendering, animation is unlikely to be supported in the future. However, support for filters may be added. It currently handles a wide variety of elements, including:
-
-`<a>` `<circle>` `<clipPath>` `<defs>` `<ellipse>` `<g>` `<image>` `<line>` `<linearGradient>` `<marker>` `<mask>` `<path>` `<pattern>` `<polygon>` `<polyline>` `<radialGradient>` `<rect>` `<stop>` `<style>` `<svg>` `<symbol>` `<text>` `<tspan>` `<use>`
-
-## Installation
-
-Follow the steps below to install LunaSVG using either [CMake](https://cmake.org/) or [Meson](https://mesonbuild.com/).
-
-### Using CMake
-
-```bash
-git clone https://github.com/sammycage/lunasvg.git
-cd lunasvg
-cmake -B build .
-cmake --build build
-cmake --install build
-```
-
-After installing LunaSVG, you can include the library in your CMake projects using `find_package`:
-
-```cmake
-find_package(lunasvg REQUIRED)
-
-# Link LunaSVG to your target
-target_link_libraries(your_target_name PRIVATE lunasvg::lunasvg)
-```
-
-Alternatively, you can use CMake's `FetchContent` to include LunaSVG directly in your project without needing to install it first:
-
-```cmake
-include(FetchContent)
-FetchContent_Declare(
-    lunasvg
-    GIT_REPOSITORY https://github.com/sammycage/lunasvg.git
-    GIT_TAG master  # Specify the desired branch or tag
-)
-FetchContent_MakeAvailable(lunasvg)
-
-# Link LunaSVG to your target
-target_link_libraries(your_target_name PRIVATE lunasvg::lunasvg)
-```
-
-Replace `your_target_name` with the name of your executable or library target.
-
-Build Options
-LunaSVG provides several build options that can be configured using -D flags when running cmake. Below is a list of available options:
-
-USE_SYSTEM_PLUTOVG (default: OFF): Use the system-installed plutovg library (version 1.0.0 or higher) instead of the bundled submodule. If the system library is not found, the build will fall back to using the submodule.
-Example:
-
-```bash
-cmake -B build -DUSE_SYSTEM_PLUTOVG=ON .
-cmake --build build
-```
-
-### Using Meson
-
-```bash
-git clone https://github.com/sammycage/lunasvg.git
-cd lunasvg
-meson setup build
-meson compile -C build
-meson install -C build
-```
-
-After installing LunaSVG, you can include the library in your Meson projects using the `dependency` function:
-
-```meson
-lunasvg_dep = dependency('lunasvg', required: true)
-```
-
-Alternatively, add `lunasvg.wrap` to your `subprojects` directory to include LunaSVG directly in your project without needing to install it first. Create a file named `lunasvg.wrap` with the following content:
-
-```ini
-[wrap-git]
-url = https://github.com/sammycage/lunasvg.git
-revision = head
-depth = 1
-
-[provide]
-lunasvg = lunasvg_dep
-```
-
-You can retrieve the dependency from the wrap fallback with:
-
-```meson
-lunasvg_dep = dependency('lunasvg', fallback: ['lunasvg', 'lunasvg_dep'])
-```
-
-## Demo
-
-LunaSVG provides a command-line tool `svg2png` for converting SVG files to PNG format.
-
-### Usage:
-```bash
-svg2png [filename] [resolution] [bgColor]
-```
-
-### Examples:
-```bash
-$ svg2png input.svg
-$ svg2png input.svg 512x512
-$ svg2png input.svg 512x512 0xff00ffff
-```
-
-## Projects Using LunaSVG
-
-- [OpenSiv3D](https://github.com/Siv3D/OpenSiv3D)
-- [PICsimLab](https://github.com/lcgamboa/picsimlab)
-- [MoneyManagerEx](https://github.com/moneymanagerex/moneymanagerex)
-- [RmlUi](https://github.com/mikke89/RmlUi)
-- [EKA2L1](https://github.com/EKA2L1/EKA2L1)
-- [ObEngine](https://github.com/ObEngine/ObEngine)
-- [OTTO](https://github.com/bitfieldaudio/OTTO)
-- [EmulationStation-DE](https://gitlab.com/es-de/emulationstation-de)
-- [SvgBooga](https://github.com/etodanik/SvgBooga/tree/main)
-- [Dear ImGui](https://github.com/ocornut/imgui)
-- [Multi Theft Auto: San Andreas](https://github.com/multitheftauto/mtasa-blue)
-- [eScada Solutions](https://www.escadasolutions.com)
-- [CARLA Simulator](https://carla.org/)
-- [AUI Framework](https://github.com/aui-framework/aui)
-- [Software Companions](http://www.softwarecompanions.com)
+- `Document::loadFromData(data, length, isDark)` chooses between light and dark colors.
+- `Document::isAnimated`, `setTime`, `click` and `forgetClicks` play the animations.
+- `setImageLoader` lets the program decode the WebP and AVIF images inside a document.
 
 ## License
 
-LunaSVG is licensed under the MIT License, see [LICENSE](https://github.com/sammycage/lunasvg/blob/master/LICENSE) for more information.
+MIT, as the original: see [LICENSE](LICENSE). The authors and licenses of every part are in
+[THIRD_PARTY.md](THIRD_PARTY.md).

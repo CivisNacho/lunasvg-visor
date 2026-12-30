@@ -1,0 +1,13 @@
+{
+  "name": "lunasvg-visor",
+  "version": "3.5.0",
+  "homepage": "https://github.com/CivisNacho/lunasvg-visor",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "harfbuzz",
+      "default-features": false
+    },
+    "sheenbidi"
+  ]
+}
