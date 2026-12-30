@@ -80,6 +80,9 @@ public:
 
     Units primitiveUnits() const { return m_primitiveUnits.value(); }
 
+    // Filter for a list of the functions of CSS, such as blur(2px) drop-shadow(1px 1px 2px red). Null if it is not valid.
+    static std::shared_ptr<SVGElement> createFromFunctions(SVGElement* element, std::string_view functions);
+
     // Filter region in the user space of the element.
     Rect filterRegion(const SVGElement* element) const;
 
@@ -90,7 +93,12 @@ private:
     SVGLength m_height;
     SVGEnumeration<Units> m_filterUnits;
     SVGEnumeration<Units> m_primitiveUnits;
+    // For the functions of CSS, which have no region: how far they draw around the element.
+    float m_outset = -1.f;
 };
+
+// Turns the source into what has to be drawn over the backdrop to get the result of a blend mode.
+void mixWithBackdrop(Canvas& source, const Canvas& backdrop, const std::string& mode);
 
 // One application of a filter to an element: decides how much of the source has to be drawn, and turns it into the
 // result.
@@ -112,6 +120,8 @@ private:
     struct Node {
         const SVGFilterPrimitiveElement* element;
         std::vector<int> inputs;
+        // Subregion in user space.
+        Rect region;
         // Part of the result, in device space, that has to be computed. Not valid when nothing uses it.
         Rect needed;
     };

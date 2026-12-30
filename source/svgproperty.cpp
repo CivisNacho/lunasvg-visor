@@ -3,6 +3,8 @@
 #include "svgparserutils.h"
 
 #include <cassert>
+#include <string>
+#include <vector>
 
 namespace lunasvg {
 
@@ -29,6 +31,7 @@ PropertyID propertyid(const std::string_view& name)
         {"elevation", PropertyID::Elevation},
         {"exponent", PropertyID::Exponent},
         {"filterUnits", PropertyID::FilterUnits},
+        {"fr", PropertyID::Fr},
         {"fx", PropertyID::Fx},
         {"fy", PropertyID::Fy},
         {"gradientTransform", PropertyID::GradientTransform},
@@ -57,6 +60,7 @@ PropertyID propertyid(const std::string_view& name)
         {"operator", PropertyID::Operator},
         {"order", PropertyID::Order},
         {"orient", PropertyID::Orient},
+        {"pathLength", PropertyID::PathLength},
         {"patternContentUnits", PropertyID::PatternContentUnits},
         {"patternTransform", PropertyID::PatternTransform},
         {"patternUnits", PropertyID::PatternUnits},
@@ -71,6 +75,7 @@ PropertyID propertyid(const std::string_view& name)
         {"radius", PropertyID::Radius},
         {"refX", PropertyID::RefX},
         {"refY", PropertyID::RefY},
+        {"requiredExtensions", PropertyID::RequiredExtensions},
         {"result", PropertyID::Result},
         {"rotate", PropertyID::Rotate},
         {"rx", PropertyID::Rx},
@@ -81,10 +86,12 @@ PropertyID propertyid(const std::string_view& name)
         {"specularConstant", PropertyID::SpecularConstant},
         {"specularExponent", PropertyID::SpecularExponent},
         {"spreadMethod", PropertyID::SpreadMethod},
+        {"startOffset", PropertyID::StartOffset},
         {"stdDeviation", PropertyID::StdDeviation},
         {"stitchTiles", PropertyID::StitchTiles},
         {"style", PropertyID::Style},
         {"surfaceScale", PropertyID::SurfaceScale},
+        {"systemLanguage", PropertyID::SystemLanguage},
         {"tableValues", PropertyID::TableValues},
         {"targetX", PropertyID::TargetX},
         {"targetY", PropertyID::TargetY},
@@ -124,6 +131,8 @@ PropertyID csspropertyid(const std::string_view& name)
         PropertyID value;
     } table[] = {
         {"alignment-baseline", PropertyID::Alignment_Baseline},
+        {"background", PropertyID::Background_Color},
+        {"background-color", PropertyID::Background_Color},
         {"baseline-shift", PropertyID::Baseline_Shift},
         {"clip-path", PropertyID::Clip_Path},
         {"clip-rule", PropertyID::Clip_Rule},
@@ -138,19 +147,24 @@ PropertyID csspropertyid(const std::string_view& name)
         {"filter", PropertyID::Filter},
         {"flood-color", PropertyID::Flood_Color},
         {"flood-opacity", PropertyID::Flood_Opacity},
+        {"font", PropertyID::Font},
         {"font-family", PropertyID::Font_Family},
         {"font-size", PropertyID::Font_Size},
         {"font-style", PropertyID::Font_Style},
         {"font-weight", PropertyID::Font_Weight},
+        {"isolation", PropertyID::Isolation},
         {"letter-spacing", PropertyID::Letter_Spacing},
         {"lighting-color", PropertyID::Lighting_Color},
+        {"marker", PropertyID::Marker},
         {"marker-end", PropertyID::Marker_End},
         {"marker-mid", PropertyID::Marker_Mid},
         {"marker-start", PropertyID::Marker_Start},
         {"mask", PropertyID::Mask},
         {"mask-type", PropertyID::Mask_Type},
+        {"mix-blend-mode", PropertyID::Mix_Blend_Mode},
         {"opacity", PropertyID::Opacity},
         {"overflow", PropertyID::Overflow},
+        {"paint-order", PropertyID::Paint_Order},
         {"pointer-events", PropertyID::Pointer_Events},
         {"stop-color", PropertyID::Stop_Color},
         {"stop-opacity", PropertyID::Stop_Opacity},
@@ -163,7 +177,12 @@ PropertyID csspropertyid(const std::string_view& name)
         {"stroke-opacity", PropertyID::Stroke_Opacity},
         {"stroke-width", PropertyID::Stroke_Width},
         {"text-anchor", PropertyID::Text_Anchor},
+        {"text-decoration", PropertyID::Text_Decoration},
+        {"text-decoration-line", PropertyID::Text_Decoration},
         {"text-orientation", PropertyID::Text_Orientation},
+        {"transform", PropertyID::Transform},
+        {"transform-box", PropertyID::Transform_Box},
+        {"transform-origin", PropertyID::Transform_Origin},
         {"visibility", PropertyID::Visibility},
         {"white-space", PropertyID::White_Space},
         {"word-spacing", PropertyID::Word_Spacing},
@@ -298,6 +317,12 @@ bool Length::parse(std::string_view input, LengthNegativeMode mode)
     }
 
     constexpr auto dpi = 96.f;
+    if(input == "rem" || input == "Q" || input == "q" || input == "ch") {
+        m_units = input == "ch" ? LengthUnits::Em : input == "rem" ? LengthUnits::Rem : LengthUnits::Px;
+        m_value = input == "rem" ? value : input == "ch" ? value / 2.f : value * dpi / 101.6f;
+        return true;
+    }
+
     switch(input.front()) {
     case '%':
         m_value = value;
@@ -380,6 +405,8 @@ float LengthContext::valueForLength(const Length& length, LengthDirection direct
         return length.value() / 100.f;
     }
 
+    if(length.units() == LengthUnits::Rem)
+        return length.value() * m_element->rootElement()->font_size();
     if(length.units() == LengthUnits::Ex)
         return length.value() * m_element->font_size() / 2.f;
     if(length.units() == LengthUnits::Em)
@@ -529,9 +556,85 @@ bool SVGRect::parse(std::string_view input)
     return true;
 }
 
+// Rewrites a transform in the syntax of CSS, with units and functions of a single axis, in the one of the attribute.
+static bool convertTransform(std::string_view input, std::string& output)
+{
+    while(skipSeparators(input)) {
+        std::string name;
+        while(!input.empty() && (IS_ALPHA(input.front()) || IS_NUM(input.front()))) {
+            name.push_back(input.front());
+            input.remove_prefix(1);
+        }
+
+        skipOptionalSpaces(input);
+        if(!skipDelimiter(input, '('))
+            return false;
+        auto end = input.find(')');
+        if(end == std::string_view::npos)
+            return false;
+        auto arguments = input.substr(0, end);
+        input.remove_prefix(end + 1);
+
+        const auto isTranslate = name.compare(0, 9, "translate") == 0;
+        const auto isAngle = name.compare(0, 6, "rotate") == 0 || name.compare(0, 4, "skew") == 0;
+        std::vector<float> values;
+        while(skipSeparators(arguments)) {
+            size_t count = 0;
+            while(count < arguments.length() && arguments[count] != ',' && !IS_WS(arguments[count]))
+                ++count;
+            auto argument = arguments.substr(0, count);
+            arguments.remove_prefix(count);
+            SVGAngle angle(PropertyID::Unknown);
+            Length length;
+            float number = 0.f;
+            if(isAngle && angle.parse(argument)) {
+                values.push_back(angle.value());
+            } else if((isTranslate || name == "matrix") && length.parse(argument, LengthNegativeMode::Allow)) {
+                values.push_back(length.units() == LengthUnits::Percent ? 0.f : length.units() == LengthUnits::Rem ? length.value() * 16.f : length.value());
+            } else if(parseNumber(argument, number)) {
+                values.push_back(argument == "%" ? number / 100.f : number);
+            } else {
+                return false;
+            }
+        }
+
+        if(values.empty())
+            return false;
+        const auto isScale = name.compare(0, 5, "scale") == 0;
+        const auto neutral = isScale ? 1.f : 0.f;
+        if(name == "translateX" || name == "scaleX") {
+            values = {values[0], neutral};
+        } else if(name == "translateY" || name == "scaleY") {
+            values = {neutral, values[0]};
+        } else if(name == "translate3d" || name == "scale3d") {
+            values.resize(2, neutral);
+        } else if(name == "translateZ" || name == "scaleZ") {
+            continue;
+        } else if(name == "skew") {
+            output += "skewX(" + std::to_string(values[0]) + ")";
+            if(values.size() < 2)
+                continue;
+            name = "skewY";
+            values = {values[1]};
+        }
+
+        output += isTranslate ? "translate" : isScale ? "scale" : name == "rotateZ" ? "rotate" : name;
+        for(size_t i = 0; i < values.size(); ++i)
+            output += (i == 0 ? "(" : ",") + std::to_string(values[i]);
+        output += ")";
+    }
+
+    return true;
+}
+
 bool SVGTransform::parse(std::string_view input)
 {
-    return m_value.parse(input.data(), input.length());
+    if(m_value.parse(input.data(), input.length()))
+        return true;
+    m_value = Transform::Identity;
+    std::string converted;
+    stripLeadingAndTrailingSpaces(input);
+    return input == "none" || (convertTransform(input, converted) && m_value.parse(converted.data(), converted.length()));
 }
 
 bool SVGPreserveAspectRatio::parse(std::string_view input)

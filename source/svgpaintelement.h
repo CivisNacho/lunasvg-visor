@@ -144,6 +144,7 @@ public:
     const SVGLength& r() const { return m_r; }
     const SVGLength& fx() const { return m_fx; }
     const SVGLength& fy() const { return m_fy; }
+    const SVGLength& fr() const { return m_fr; }
 
     bool applyPaint(SVGRenderState& state, float opacity) const final;
 
@@ -154,6 +155,7 @@ private:
     SVGLength m_r;
     SVGLength m_fx;
     SVGLength m_fy;
+    SVGLength m_fr;
 };
 
 class SVGRadialGradientAttributes : public SVGGradientAttributes {
@@ -171,6 +173,9 @@ public:
     bool hasR() const { return m_r; }
     bool hasFx() const { return m_fx; }
     bool hasFy() const { return m_fy; }
+    bool hasFr() const { return m_fr; }
+    const SVGLength& fr() const { return m_fr->fr(); }
+    void setFr(const SVGRadialGradientElement* value) { m_fr = value; }
 
     void setCx(const SVGRadialGradientElement* value) { m_cx = value; }
     void setCy(const SVGRadialGradientElement* value) { m_cy = value; }
@@ -183,6 +188,7 @@ public:
         if(!m_cx) { m_cx = element; }
         if(!m_cy) { m_cy = element; }
         if(!m_r) { m_r = element; }
+        if(!m_fr) { m_fr = element; }
     }
 
 private:
@@ -191,6 +197,7 @@ private:
     const SVGRadialGradientElement* m_r{nullptr};
     const SVGRadialGradientElement* m_fx{nullptr};
     const SVGRadialGradientElement* m_fy{nullptr};
+    const SVGRadialGradientElement* m_fr{nullptr};
 };
 
 class SVGPatternAttributes;

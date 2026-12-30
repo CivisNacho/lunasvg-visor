@@ -20,11 +20,14 @@ public:
     const SVGMaskElement* masker() const { return m_masker; }
     const SVGFilterElement* filter() const { return m_filter; }
     float opacity() const { return m_opacity; }
+    const std::string& blendMode() const { return m_blend_mode; }
 
 private:
     const SVGClipPathElement* m_clipper;
     const SVGMaskElement* m_masker;
     const SVGFilterElement* m_filter;
+    const std::string& m_blend_mode;
+    const bool m_isolated;
     const float m_opacity;
 };
 

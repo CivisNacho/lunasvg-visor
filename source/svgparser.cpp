@@ -2,6 +2,8 @@
 #include "svgelement.h"
 #include "svgparserutils.h"
 
+#include <algorithm>
+#include <map>
 #include <cassert>
 
 namespace lunasvg {
@@ -606,9 +608,15 @@ inline void parseInlineStyle(std::string_view input, SVGElement* element)
             input.remove_prefix(1);
         }
 
+        auto specificity = 0x100;
+        if(auto n = value.find('!'); n != std::string::npos && value.find("important", n) != std::string::npos) {
+            value.resize(n);
+            specificity = 0x1000;
+        }
+
         auto id = csspropertyid(name);
         if(id != PropertyID::Unknown)
-            element->setAttribute(0x100, id, value);
+            element->setAttribute(specificity, id, value);
         skipOptionalSpacesOrDelimiter(input, ';');
     }
 }
@@ -708,8 +716,66 @@ inline bool readIdentifier(std::string_view& input, std::string& output)
     return true;
 }
 
+using EntityMap = std::map<std::string, std::string, std::less<>>;
+
+// <!ENTITY name "value"> in the internal subset of the document type.
+static void parseEntities(std::string_view input, EntityMap& entities)
+{
+    for(size_t n; (n = input.find("<!ENTITY")) != std::string_view::npos;) {
+        input.remove_prefix(n + 8);
+        std::string name;
+        skipOptionalSpaces(input);
+        if(!readIdentifier(input, name) || !skipOptionalSpaces(input) || (input.front() != '"' && input.front() != '\''))
+            continue;
+        auto quote = input.front();
+        input.remove_prefix(1);
+        auto end = input.find(quote);
+        if(end == std::string_view::npos)
+            return;
+        entities.emplace(name, input.substr(0, end));
+        input.remove_prefix(end + 1);
+    }
+}
+
+// Returns false if they nest or grow too much, which only a malicious document does.
+static bool expandEntities(std::string_view input, const EntityMap& entities, std::string& output, int depth = 0)
+{
+    constexpr size_t kMaxLength = size_t(256) << 20;
+    if(depth > 16)
+        return false;
+    while(!input.empty()) {
+        auto n = std::min(input.find('&'), input.length());
+        output.append(input.substr(0, n));
+        input.remove_prefix(n);
+        if(input.empty())
+            break;
+        auto end = input.find(';');
+        auto it = end == std::string_view::npos ? entities.end() : entities.find(input.substr(1, end - 1));
+        if(it == entities.end()) {
+            output.push_back('&');
+            input.remove_prefix(1);
+        } else {
+            if(!expandEntities(it->second, entities, output, depth + 1))
+                return false;
+            input.remove_prefix(end + 1);
+        }
+
+        if(output.length() > kMaxLength) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+inline bool isTextContainer(const SVGElement* element)
+{
+    return element && (element->id() == ElementID::Text || element->id() == ElementID::Tspan || element->id() == ElementID::TextPath);
+}
+
 bool Document::parse(const char* data, size_t length)
 {
+    std::string expanded;
     std::string buffer;
     std::string styleSheet;
     SVGElement* currentElement = nullptr;
@@ -717,7 +783,7 @@ bool Document::parse(const char* data, size_t length)
     auto handleText = [&](const std::string_view& text, bool in_cdata) {
         if(text.empty() || currentElement == nullptr || ignoring > 0)
             return;
-        if(currentElement->id() != ElementID::Text && currentElement->id() != ElementID::Tspan && currentElement->id() != ElementID::Style) {
+        if(currentElement->id() != ElementID::Text && currentElement->id() != ElementID::Tspan && currentElement->id() != ElementID::TextPath && currentElement->id() != ElementID::Style) {
             return;
         }
 
@@ -784,10 +850,19 @@ bool Document::parse(const char* data, size_t length)
                     if(input.front() == '[') {
                         int depth = 1;
                         input.remove_prefix(1);
+                        const auto subset = input;
                         while(!input.empty() && depth > 0) {
                             if(input.front() == '[') ++depth;
                             else if(input.front() == ']') --depth;
                             input.remove_prefix(1);
+                        }
+
+                        EntityMap entities;
+                        parseEntities(subset.substr(0, subset.length() - input.length()), entities);
+                        if(!entities.empty() && expanded.empty()) {
+                            if(!expandEntities(input, entities, expanded))
+                                return false;
+                            input = expanded;
                         }
                     } else {
                         input.remove_prefix(1);
@@ -809,6 +884,8 @@ bool Document::parse(const char* data, size_t length)
                 return false;
             if(ignoring == 0) {
                 auto id = elementid(buffer);
+                if(id == ElementID::G && currentElement->id() == ElementID::Tspan && (buffer == "a" || buffer == "svg:a"))
+                    id = ElementID::Tspan;
                 if(id != currentElement->id())
                     return false;
                 currentElement = currentElement->parentElement();
@@ -829,6 +906,8 @@ bool Document::parse(const char* data, size_t length)
             ++ignoring;
         } else {
             auto id = elementid(buffer);
+            if(id == ElementID::G && isTextContainer(currentElement) && (buffer == "a" || buffer == "svg:a"))
+                id = ElementID::Tspan; // a link in the middle of a text is part of it
             if(id == ElementID::Unknown) {
                 ignoring = 1;
             } else {
@@ -863,6 +942,19 @@ bool Document::parse(const char* data, size_t length)
             auto id = PropertyID::Unknown;
             if(element != nullptr)
                 id = propertyid(buffer);
+            const auto isPlainReference = buffer == "href";
+            switch(id) { // these are only for CSS
+            case PropertyID::Background_Color:
+            case PropertyID::Font:
+            case PropertyID::Isolation:
+            case PropertyID::Marker:
+            case PropertyID::Mix_Blend_Mode:
+                id = PropertyID::Unknown;
+                break;
+            default:
+                break;
+            }
+
             if(id != PropertyID::Unknown) {
                 decodeText(input.substr(0, n), buffer);
                 if(id == PropertyID::Style) {
@@ -871,7 +963,8 @@ bool Document::parse(const char* data, size_t length)
                 } else {
                     if(id == PropertyID::Id)
                         m_rootElement->addElementById(buffer, element);
-                    element->setAttribute(0x1, id, buffer);
+                    // href wins over xlink:href, whatever their order.
+                    element->setAttribute(id == PropertyID::Href && isPlainReference ? 0x2 : 0x1, id, buffer);
                 }
             }
 

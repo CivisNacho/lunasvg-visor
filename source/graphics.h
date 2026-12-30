@@ -349,6 +349,7 @@ public:
     void addEllipse(float cx, float cy, float rx, float ry);
     void addRoundRect(float x, float y, float w, float h, float rx, float ry);
     void addRect(float x, float y, float w, float h);
+    float length() const;
 
     void addEllipse(const Point& center, const Size& radii);
     void addRoundRect(const Rect& rect, const Size& radii);
@@ -443,6 +444,9 @@ public:
 
     float measureText(const std::u32string_view& text) const;
 
+    // This font or, if it does not have the character, another one of the system that does.
+    Font fontForCharacter(char32_t character, bool bold, bool italic) const;
+
     const FontFace& face() const { return m_face; }
     float size() const { return m_size; }
 
@@ -515,7 +519,7 @@ public:
     void setColor(const Color& color);
     void setColor(float r, float g, float b, float a);
     void setLinearGradient(float x1, float y1, float x2, float y2, SpreadMethod spread, const GradientStops& stops, const Transform& transform);
-    void setRadialGradient(float cx, float cy, float r, float fx, float fy, SpreadMethod spread, const GradientStops& stops, const Transform& transform);
+    void setRadialGradient(float cx, float cy, float r, float fx, float fy, float fr, SpreadMethod spread, const GradientStops& stops, const Transform& transform);
     void setTexture(const Canvas& source, TextureType type, float opacity, const Transform& transform);
 
     void fillPath(const Path& path, FillRule fillRule, const Transform& transform);

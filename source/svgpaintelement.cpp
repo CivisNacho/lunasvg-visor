@@ -124,7 +124,16 @@ static GradientStops buildGradientStops(const SVGGradientElement* element, float
         auto childElement = toSVGElement(child);
         if(childElement && childElement->id() == ElementID::Stop) {
             auto stopElement = static_cast<SVGStopElement*>(childElement);
-            gradientStops.push_back(stopElement->gradientStop(opacity));
+            auto stop = stopElement->gradientStop(opacity);
+            if(!gradientStops.empty())
+                stop.offset = std::max(stop.offset, gradientStops.back().offset);
+            // Of the stops in the same place only the first and the last one are seen.
+            if(gradientStops.size() > 1 && std::nextafter(gradientStops[gradientStops.size() - 2].offset, 2.f) == stop.offset)
+                gradientStops.pop_back();
+            // plutovg skips a stop that is exactly in the place of the previous one.
+            if(!gradientStops.empty() && gradientStops.back().offset == stop.offset)
+                stop.offset = std::nextafter(stop.offset, 2.f);
+            gradientStops.push_back(stop);
         }
     }
 
@@ -136,7 +145,13 @@ bool SVGLinearGradientElement::applyPaint(SVGRenderState& state, float opacity) 
     auto attributes = collectGradientAttributes();
     auto gradientContentElement = attributes.gradientContentElement();
     auto gradientStops = buildGradientStops(gradientContentElement, opacity);
-    if(gradientStops.empty())
+    if(gradientStops.empty()) {
+        state->setColor(Color::Transparent);
+        return true;
+    }
+
+    // There is nothing to fit the gradient to, so the fallback color is used.
+    if(attributes.gradientUnits() == Units::ObjectBoundingBox && state.fillBoundingBox().isEmpty())
         return false;
     LengthContext lengthContext(this, attributes.gradientUnits());
     auto x1 = lengthContext.valueForLength(attributes.x1());
@@ -168,12 +183,14 @@ SVGRadialGradientElement::SVGRadialGradientElement(Document* document)
     , m_r(PropertyID::R, LengthDirection::Diagonal, LengthNegativeMode::Forbid, 50.f, LengthUnits::Percent)
     , m_fx(PropertyID::Fx, LengthDirection::Horizontal, LengthNegativeMode::Allow, 0.f, LengthUnits::None)
     , m_fy(PropertyID::Fy, LengthDirection::Vertical, LengthNegativeMode::Allow, 0.f, LengthUnits::None)
+    , m_fr(PropertyID::Fr, LengthDirection::Diagonal, LengthNegativeMode::Forbid, 0.f, LengthUnits::None)
 {
     addProperty(m_cx);
     addProperty(m_cy);
     addProperty(m_r);
     addProperty(m_fx);
     addProperty(m_fy);
+    addProperty(m_fr);
 }
 
 bool SVGRadialGradientElement::applyPaint(SVGRenderState& state, float opacity) const
@@ -181,7 +198,13 @@ bool SVGRadialGradientElement::applyPaint(SVGRenderState& state, float opacity) 
     auto attributes = collectGradientAttributes();
     auto gradientContentElement = attributes.gradientContentElement();
     auto gradientStops = buildGradientStops(gradientContentElement, opacity);
-    if(gradientStops.empty())
+    if(gradientStops.empty()) {
+        state->setColor(Color::Transparent);
+        return true;
+    }
+
+    // There is nothing to fit the gradient to, so the fallback color is used.
+    if(attributes.gradientUnits() == Units::ObjectBoundingBox && state.fillBoundingBox().isEmpty())
         return false;
     LengthContext lengthContext(this, attributes.gradientUnits());
     auto r = lengthContext.valueForLength(attributes.r());
@@ -204,7 +227,7 @@ bool SVGRadialGradientElement::applyPaint(SVGRenderState& state, float opacity) 
         gradientTransform.postMultiply(Transform(bbox.w, 0, 0, bbox.h, bbox.x, bbox.y));
     }
 
-    state->setRadialGradient(cx, cy, r, fx, fy, spreadMethod, gradientStops, gradientTransform);
+    state->setRadialGradient(cx, cy, r, fx, fy, std::min(lengthContext.valueForLength(attributes.fr()), r * 0.999f), spreadMethod, gradientStops, gradientTransform);
     return true;
 }
 
@@ -227,6 +250,10 @@ SVGRadialGradientAttributes SVGRadialGradientElement::collectGradientAttributes(
                 attributes.setFx(element);
             if(!attributes.hasFy() && element->hasAttribute(PropertyID::Fy)) {
                 attributes.setFy(element);
+            }
+
+            if(!attributes.hasFr() && element->hasAttribute(PropertyID::Fr)) {
+                attributes.setFr(element);
             }
         }
 

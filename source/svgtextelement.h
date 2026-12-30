@@ -35,6 +35,7 @@ using SVGTextPositionList = std::vector<SVGTextPosition>;
 struct SVGTextFragment {
     explicit SVGTextFragment(const SVGTextPositioningElement* element) : element(element) {}
     const SVGTextPositioningElement* element;
+    Font font; // the one of the element, or another one if it lacks these characters
     Transform lengthAdjustTransform;
     size_t offset = 0;
     size_t length = 0;
@@ -83,6 +84,7 @@ public:
     LengthAdjust lengthAdjust() const { return m_lengthAdjust.value(); }
 
     const Font& font() const { return m_font; }
+    Font fontForCharacter(char32_t character) const { return m_font.fontForCharacter(character, m_bold, m_italic); }
     const SVGPaintServer& fill() const { return m_fill; }
     const SVGPaintServer& stroke() const { return m_stroke; }
 
@@ -90,6 +92,8 @@ public:
     bool isUprightTextOrientation() const { return m_text_orientation == TextOrientation::Upright; }
 
     const StrokeData& strokeData() const { return m_strokeData; }
+    PaintOrder paint_order() const { return m_paint_order; }
+    int text_decoration() const { return m_text_decoration; }
     float letter_spacing() const { return m_letter_spacing; }
     float word_spacing() const { return m_word_spacing; }
     float baseline_offset() const { return m_baseline_offset; }
@@ -117,6 +121,10 @@ private:
     SVGPaintServer m_stroke;
 
     StrokeData m_strokeData;
+    PaintOrder m_paint_order = kDefaultPaintOrder;
+    int m_text_decoration = 0;
+    bool m_bold = false;
+    bool m_italic = false;
     float m_letter_spacing = 0.f;
     float m_word_spacing = 0.f;
     float m_baseline_offset = 0.f;
@@ -132,6 +140,16 @@ private:
 class SVGTSpanElement final : public SVGTextPositioningElement {
 public:
     SVGTSpanElement(Document* document);
+};
+
+class SVGTextPathElement final : public SVGTextPositioningElement, public SVGURIReference {
+public:
+    SVGTextPathElement(Document* document);
+
+    const SVGLength& startOffset() const { return m_startOffset; }
+
+private:
+    SVGLength m_startOffset;
 };
 
 class SVGTextElement final : public SVGTextPositioningElement {

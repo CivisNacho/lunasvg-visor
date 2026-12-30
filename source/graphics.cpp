@@ -247,12 +247,46 @@ void Path::close()
 
 void Path::addEllipse(float cx, float cy, float rx, float ry)
 {
-    plutovg_path_add_ellipse(ensure(), cx, cy, rx, ry);
+    // Dashes start at the right and go clockwise.
+    const auto kx = rx * PLUTOVG_KAPPA;
+    const auto ky = ry * PLUTOVG_KAPPA;
+    moveTo(cx + rx, cy);
+    cubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    cubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    cubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    cubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    close();
+}
+
+float Path::length() const
+{
+    return m_data ? plutovg_path_length(m_data) : 0.f;
 }
 
 void Path::addRoundRect(float x, float y, float w, float h, float rx, float ry)
 {
-    plutovg_path_add_round_rect(ensure(), x, y, w, h, rx, ry);
+    rx = std::min(rx, w * 0.5f);
+    ry = std::min(ry, h * 0.5f);
+    if(!(rx > 0.f) || !(ry > 0.f)) {
+        addRect(x, y, w, h);
+        return;
+    }
+
+    // Dashes start where the specification says: at the top left, after the corner.
+    const auto cx = rx * (1.f - PLUTOVG_KAPPA);
+    const auto cy = ry * (1.f - PLUTOVG_KAPPA);
+    const auto right = x + w;
+    const auto bottom = y + h;
+    moveTo(x + rx, y);
+    lineTo(right - rx, y);
+    cubicTo(right - cx, y, right, y + cy, right, y + ry);
+    lineTo(right, bottom - ry);
+    cubicTo(right, bottom - cy, right - cx, bottom, right - rx, bottom);
+    lineTo(x + rx, bottom);
+    cubicTo(x + cx, bottom, x, bottom - cy, x, bottom - ry);
+    lineTo(x, y + ry);
+    cubicTo(x, y + cy, x + cx, y, x + rx, y);
+    close();
 }
 
 void Path::addRect(float x, float y, float w, float h)
@@ -434,9 +468,26 @@ FontFace FontFaceCache::getFontFace(const std::string& family, bool bold, bool i
         {"serif", "DejaVu Serif"},
         {"monospace", "DejaVu Sans Mono"},
 #else
+        {"serif", "Times New Roman"}, // the first one is used when no family is available, as browsers do
         {"sans-serif", "Arial"},
-        {"serif", "Times New Roman"},
-        {"monospace", "Courier New"},
+        {"monospace", "Consolas"},
+        {"system-ui", "Segoe UI"},
+        {"ui-sans-serif", "Segoe UI"},
+        {"-apple-system", "Segoe UI"},
+        {"BlinkMacSystemFont", "Segoe UI"},
+        {"ui-monospace", "Consolas"},
+        // Fonts of other systems and the ones with the same shapes here.
+        {"Helvetica", "Arial"},
+        {"Helvetica Neue", "Arial"},
+        {"Liberation Sans", "Arial"},
+        {"Nimbus Sans L", "Arial"},
+        {"Sans", "Arial"},
+        {"Times", "Times New Roman"},
+        {"Liberation Serif", "Times New Roman"},
+        {"Courier", "Courier New"},
+        {"Liberation Mono", "Courier New"},
+        {"Bitstream Vera Sans", "Verdana"},
+        {"DejaVu Sans", "Verdana"},
 #endif
         {"cursive", "Comic Sans MS"},
         {"fantasy", "Impact"}
@@ -494,6 +545,28 @@ float Font::measureText(const std::u32string_view& text) const
     return 0;
 }
 
+Font Font::fontForCharacter(char32_t character, bool bold, bool italic) const
+{
+    if(m_face.isNull() || character <= 0x20 || character == 0xA0 || plutovg_font_face_has_glyph(m_face.get(), character))
+        return *this;
+    // From the most general to the ones for a single script. In the Chinese characters the shapes are those of simplified Chinese,
+    // unless there is something else in the text that tells its language.
+    static const char* const families[] = {
+        "Segoe UI", "Arial", "Microsoft YaHei", "Yu Gothic", "MS Gothic", "Malgun Gothic", "Microsoft JhengHei", "Nirmala UI", "Leelawadee UI",
+        "Ebrima", "Gadugi", "Microsoft Himalaya", "Myanmar Text", "Mongolian Baiti", "Segoe UI Symbol", "Segoe UI Emoji", "Cambria Math",
+        "Segoe UI Historic", "SimSun-ExtB"
+    };
+
+    for(auto family : families) {
+        auto face = fontFaceCache()->getFontFace(family, bold, italic);
+        if(!face.isNull() && plutovg_font_face_has_glyph(face.get(), character)) {
+            return Font(face, m_size);
+        }
+    }
+
+    return *this;
+}
+
 std::shared_ptr<Canvas> Canvas::create(const Bitmap& bitmap)
 {
     return std::shared_ptr<Canvas>(new Canvas(bitmap));
@@ -526,14 +599,42 @@ void Canvas::setColor(float r, float g, float b, float a)
     plutovg_canvas_set_rgba(m_canvas, r, g, b, a);
 }
 
-void Canvas::setLinearGradient(float x1, float y1, float x2, float y2, SpreadMethod spread, const GradientStops& stops, const Transform& transform)
+// plutovg interpolates premultiplied colors and SVG the plain ones, which differ where color and opacity change at once.
+// Steps in between bring one close to the other.
+static GradientStops unpremultipliedStops(const GradientStops& stops)
 {
-    plutovg_canvas_set_linear_gradient(m_canvas, x1, y1, x2, y2, static_cast<plutovg_spread_method_t>(spread), stops.data(), stops.size(), &transform.matrix());
+    constexpr int kSteps = 32;
+    GradientStops result;
+    for(const auto& stop : stops) {
+        if(!result.empty()) {
+            const auto last = result.back();
+            const auto& a = last.color;
+            const auto& b = stop.color;
+            if(a.a != b.a && (a.r != b.r || a.g != b.g || a.b != b.b) && stop.offset > last.offset) {
+                for(int i = 1; i < kSteps; ++i) {
+                    const auto t = static_cast<float>(i) / kSteps;
+                    auto mix = [t](float from, float to) { return from + (to - from) * t; };
+                    result.push_back({mix(last.offset, stop.offset), {mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a)}});
+                }
+            }
+        }
+
+        result.push_back(stop);
+    }
+
+    return result;
 }
 
-void Canvas::setRadialGradient(float cx, float cy, float r, float fx, float fy, SpreadMethod spread, const GradientStops& stops, const Transform& transform)
+void Canvas::setLinearGradient(float x1, float y1, float x2, float y2, SpreadMethod spread, const GradientStops& stops, const Transform& transform)
 {
-    plutovg_canvas_set_radial_gradient(m_canvas, cx, cy, r, fx, fy, 0.f, static_cast<plutovg_spread_method_t>(spread), stops.data(), stops.size(), &transform.matrix());
+    const auto colors = unpremultipliedStops(stops);
+    plutovg_canvas_set_linear_gradient(m_canvas, x1, y1, x2, y2, static_cast<plutovg_spread_method_t>(spread), colors.data(), colors.size(), &transform.matrix());
+}
+
+void Canvas::setRadialGradient(float cx, float cy, float r, float fx, float fy, float fr, SpreadMethod spread, const GradientStops& stops, const Transform& transform)
+{
+    const auto colors = unpremultipliedStops(stops);
+    plutovg_canvas_set_radial_gradient(m_canvas, cx, cy, r, fx, fy, fr, static_cast<plutovg_spread_method_t>(spread), colors.data(), colors.size(), &transform.matrix());
 }
 
 void Canvas::setTexture(const Canvas& source, TextureType type, float opacity, const Transform& transform)
@@ -611,8 +712,13 @@ void Canvas::strokeText(const std::u32string_view& text, const StrokeData& strok
     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
     plutovg_path_t* path = plutovg_path_create();
     auto x = origin.x;
-    for(auto codepoint : text)
+    char32_t previous = 0;
+    for(auto codepoint : text) {
+        x += plutovg_font_face_get_kerning(font.face().get(), font.size(), previous, codepoint);
+        previous = codepoint;
         x += plutovg_font_face_traverse_glyph_path(font.face().get(), font.size(), x, origin.y, codepoint, traverseClosedGlyph, path);
+    }
+
     if(plutovg_path_get_elements(path, nullptr) > 0)
         plutovg_path_close(path);
     plutovg_canvas_stroke_path(m_canvas, path);

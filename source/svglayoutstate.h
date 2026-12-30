@@ -15,6 +15,12 @@ public:
 
     const Paint& fill() const { return m_fill; }
     const Paint& stroke() const { return m_stroke; }
+    const Color& background_color() const { return m_background_color; }
+    const std::string& filter_functions() const { return m_filter_functions; }
+    const std::string& blend_mode() const { return m_blend_mode; }
+    bool isolated() const { return m_isolated; }
+    PaintOrder paint_order() const { return m_paint_order; }
+    int text_decoration() const { return m_text_decoration; }
 
     const Color& color() const { return m_color; }
     const Color& stop_color() const { return m_stop_color; }
@@ -78,6 +84,14 @@ private:
 
     Paint m_fill{Color::Black};
     Paint m_stroke{Color::Transparent};
+    bool m_fill_current = false; // currentColor is inherited as such
+    bool m_stroke_current = false;
+    Color m_background_color = Color::Transparent;
+    std::string m_filter_functions;
+    std::string m_blend_mode;
+    bool m_isolated = false;
+    PaintOrder m_paint_order = kDefaultPaintOrder;
+    int m_text_decoration = 0;
 
     Color m_color = Color::Black;
     Color m_stop_color = Color::Black;
@@ -90,7 +104,7 @@ private:
     float m_stop_opacity = 1.f;
     float m_flood_opacity = 1.f;
     float m_stroke_miterlimit = 4.f;
-    float m_font_size = 12.f;
+    float m_font_size = 16.f;
 
     Length m_letter_spacing{0.f, LengthUnits::None};
     Length m_word_spacing{0.f, LengthUnits::None};

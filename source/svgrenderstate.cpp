@@ -7,13 +7,15 @@ SVGBlendInfo::SVGBlendInfo(const SVGElement* element)
     : m_clipper(element->clipper())
     , m_masker(element->masker())
     , m_filter(element->filter())
+    , m_blend_mode(element->blendMode())
+    , m_isolated(element->isIsolated())
     , m_opacity(element->opacity())
 {
 }
 
 bool SVGBlendInfo::requiresCompositing(SVGRenderMode mode) const
 {
-    return (m_clipper && m_clipper->requiresMasking()) || (mode == SVGRenderMode::Painting && (m_masker || m_filter || m_opacity < 1.f));
+    return (m_clipper && m_clipper->requiresMasking()) || (mode == SVGRenderMode::Painting && (m_masker || m_filter || !m_blend_mode.empty() || m_isolated || m_opacity < 1.f));
 }
 
 bool SVGRenderState::hasCycleReference(const SVGElement* element) const
@@ -68,7 +70,16 @@ void SVGRenderState::endGroup(const SVGBlendInfo& blendInfo)
         blendInfo.masker()->applyMask(*this);
     }
 
-    if(m_filterOperation && m_filterOperation->scale() < 1.f) {
+    if(m_mode == SVGRenderMode::Painting && !blendInfo.blendMode().empty()) {
+        if(m_filterOperation && m_filterOperation->scale() < 1.f) {
+            auto canvas = Canvas::create(m_parent->m_canvas->extents());
+            canvas->blendScaledCanvas(*m_canvas, 1.f / m_filterOperation->scale(), 1.f);
+            m_canvas = std::move(canvas);
+        }
+
+        mixWithBackdrop(*m_canvas, *m_parent->m_canvas, blendInfo.blendMode());
+        m_parent->m_canvas->blendCanvas(*m_canvas, BlendMode::Src_Over, opacity);
+    } else if(m_filterOperation && m_filterOperation->scale() < 1.f) {
         m_parent->m_canvas->blendScaledCanvas(*m_canvas, 1.f / m_filterOperation->scale(), opacity);
     } else {
         m_parent->m_canvas->blendCanvas(*m_canvas, BlendMode::Src_Over, opacity);

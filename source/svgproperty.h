@@ -3,6 +3,8 @@
 
 #include "graphics.h"
 
+#include <array>
+
 #include <string>
 
 namespace lunasvg {
@@ -12,6 +14,7 @@ enum class PropertyID : uint8_t {
     Alignment_Baseline,
     Amplitude,
     Azimuth,
+    Background_Color,
     BaseFrequency,
     Baseline_Shift,
     Bias,
@@ -41,10 +44,12 @@ enum class PropertyID : uint8_t {
     FilterUnits,
     Flood_Color,
     Flood_Opacity,
+    Font,
     Font_Family,
     Font_Size,
     Font_Style,
     Font_Weight,
+    Fr,
     Fx,
     Fy,
     GradientTransform,
@@ -55,6 +60,7 @@ enum class PropertyID : uint8_t {
     In,
     In2,
     Intercept,
+    Isolation,
     K1,
     K2,
     K3,
@@ -64,6 +70,7 @@ enum class PropertyID : uint8_t {
     Letter_Spacing,
     Lighting_Color,
     LimitingConeAngle,
+    Marker,
     Marker_End,
     MarkerHeight,
     Marker_Mid,
@@ -74,6 +81,7 @@ enum class PropertyID : uint8_t {
     MaskContentUnits,
     Mask_Type,
     MaskUnits,
+    Mix_Blend_Mode,
     Mode,
     NumOctaves,
     Offset,
@@ -82,6 +90,8 @@ enum class PropertyID : uint8_t {
     Order,
     Orient,
     Overflow,
+    Paint_Order,
+    PathLength,
     PatternContentUnits,
     PatternTransform,
     PatternUnits,
@@ -97,6 +107,7 @@ enum class PropertyID : uint8_t {
     Radius,
     RefX,
     RefY,
+    RequiredExtensions,
     Result,
     Rotate,
     Rx,
@@ -107,6 +118,7 @@ enum class PropertyID : uint8_t {
     SpecularConstant,
     SpecularExponent,
     SpreadMethod,
+    StartOffset,
     StdDeviation,
     StitchTiles,
     Stop_Color,
@@ -121,13 +133,17 @@ enum class PropertyID : uint8_t {
     Stroke_Width,
     Style,
     SurfaceScale,
+    SystemLanguage,
     TableValues,
     TargetX,
     TargetY,
     Text_Anchor,
+    Text_Decoration,
     TextLength,
     Text_Orientation,
     Transform,
+    Transform_Box,
+    Transform_Origin,
     Type,
     Values,
     ViewBox,
@@ -195,6 +211,26 @@ private:
     std::string m_id;
     Color m_color = Color::Transparent;
 };
+
+// What is painted first, second and third.
+enum class PaintPhase : uint8_t {
+    Fill,
+    Stroke,
+    Markers
+};
+
+using PaintOrder = std::array<PaintPhase, 3>;
+constexpr PaintOrder kDefaultPaintOrder = {PaintPhase::Fill, PaintPhase::Stroke, PaintPhase::Markers};
+
+enum TextDecoration {
+    TextDecorationUnderline = 1,
+    TextDecorationOverline = 2,
+    TextDecorationLineThrough = 4
+};
+
+// The paint of the element that a marker is drawn for, in place of the id of a paint server.
+constexpr const char* kContextFill = " context-fill";
+constexpr const char* kContextStroke = " context-stroke";
 
 enum class Display : uint8_t {
     Inline,
@@ -358,7 +394,8 @@ enum class LengthUnits : uint8_t {
     Percent,
     Px,
     Em,
-    Ex
+    Ex,
+    Rem
 };
 
 enum class LengthDirection : uint8_t {

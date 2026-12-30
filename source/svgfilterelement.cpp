@@ -1092,6 +1092,40 @@ FilterImagePtr SVGFilterPrimitiveElement::applyBlend(const FilterContext& contex
     });
 }
 
+void mixWithBackdrop(Canvas& source, const Canvas& backdrop, const std::string& name)
+{
+    const auto mode = parseBlend(name);
+    if(mode == FilterBlend::Normal)
+        return;
+    const auto& tables = colorTables();
+    const auto x0 = std::max(source.x(), backdrop.x());
+    const auto y0 = std::max(source.y(), backdrop.y());
+    const auto x1 = std::min(source.x() + source.width(), backdrop.x() + backdrop.width());
+    const auto y1 = std::min(source.y() + source.height(), backdrop.y() + backdrop.height());
+    auto row = [](const Canvas& canvas, int x, int y) {
+        return reinterpret_cast<uint32_t*>(plutovg_surface_get_data(canvas.surface())
+            + static_cast<size_t>(y - canvas.y()) * plutovg_surface_get_stride(canvas.surface())) + (x - canvas.x());
+    };
+
+    for(int y = y0; y < y1; ++y) {
+        const auto pixels = row(source, x0, y);
+        const auto behind = row(backdrop, x0, y);
+        for(int i = 0; i < x1 - x0; ++i) {
+            if((pixels[i] >> 24) == 0 || (behind[i] >> 24) == 0)
+                continue;
+            const auto s = loadPixel(pixels[i], false, tables);
+            const auto b = loadPixel(behind[i], false, tables);
+            const auto mixed = blendColor(mode, unpremultiplied(b), unpremultiplied(s));
+            const auto both = s.a * b.a;
+            const Pixel result = {
+                s.r * (1.f - b.a) + mixed.r * both, s.g * (1.f - b.a) + mixed.g * both, s.b * (1.f - b.a) + mixed.b * both, s.a
+            };
+
+            pixels[i] = storePixel(result, false, tables);
+        }
+    }
+}
+
 FilterImagePtr SVGFilterPrimitiveElement::applyComposite(const FilterContext& context, const FilterImagePtr& in1, const FilterImagePtr& in2) const
 {
     const auto& name = getAttribute(PropertyID::Operator);
@@ -1944,8 +1978,155 @@ SVGFilterElement::SVGFilterElement(Document* document)
     addProperty(m_primitiveUnits);
 }
 
+std::shared_ptr<SVGElement> SVGFilterElement::createFromFunctions(SVGElement* element, std::string_view input)
+{
+    auto filter = std::make_shared<SVGFilterElement>(element->document());
+    filter->setParentElement(element);
+    filter->setAttribute(0x1, PropertyID::Color_Interpolation_Filters, "sRGB");
+    filter->m_outset = 0.f;
+
+    LengthContext lengthContext(element);
+    auto add = [&](SVGElement* parent, ElementID id, std::initializer_list<std::pair<PropertyID, std::string>> attributes) {
+        auto child = static_cast<SVGElement*>(parent->addChild(SVGElement::create(element->document(), id)));
+        for(const auto& attribute : attributes)
+            child->setAttribute(0x1, attribute.first, attribute.second);
+        return child;
+    };
+
+    auto transfer = [&](float slope, float intercept) {
+        auto child = add(filter.get(), ElementID::FeComponentTransfer, {});
+        for(auto id : {ElementID::FeFuncR, ElementID::FeFuncG, ElementID::FeFuncB}) {
+            add(child, id, {{PropertyID::Type, "linear"}, {PropertyID::Slope, std::to_string(slope)}, {PropertyID::Intercept, std::to_string(intercept)}});
+        }
+    };
+
+    while(skipOptionalSpaces(input)) {
+        auto open = input.find('(');
+        if(open == std::string_view::npos)
+            return nullptr;
+        const auto name = input.substr(0, open);
+        input.remove_prefix(open + 1);
+        size_t end = 0;
+        for(int depth = 1; end < input.length(); ++end) {
+            if(input[end] == '(') ++depth;
+            else if(input[end] == ')' && --depth == 0) {
+                break;
+            }
+        }
+
+        if(end == input.length())
+            return nullptr;
+        auto arguments = input.substr(0, end);
+        input.remove_prefix(end + 1);
+        stripLeadingAndTrailingSpaces(arguments);
+
+        if(name == "blur" || name == "drop-shadow") {
+            std::vector<float> lengths;
+            std::string color;
+            while(skipOptionalSpaces(arguments)) {
+                size_t count = 0;
+                for(int depth = 0; count < arguments.length() && (depth > 0 || !IS_WS(arguments[count])); ++count)
+                    depth += arguments[count] == '(' ? 1 : arguments[count] == ')' ? -1 : 0;
+                auto word = arguments.substr(0, count);
+                arguments.remove_prefix(count);
+                if(Length length; length.parse(word, LengthNegativeMode::Allow)) {
+                    if(length.units() == LengthUnits::Percent || (name == "blur" && length.units() == LengthUnits::None && length.value() != 0.f))
+                        return nullptr;
+                    lengths.push_back(lengthContext.valueForLength(length, LengthDirection::Diagonal));
+                } else {
+                    if(!color.empty())
+                        return nullptr;
+                    color.assign(word);
+                }
+            }
+
+            // A function that is not valid makes the whole list invalid.
+            if(name == "blur" ? lengths.size() > 1 || !color.empty() : lengths.size() < 2 || lengths.size() > 3)
+                return nullptr;
+            if(!lengths.empty() && lengths.size() != 2 && lengths.back() < 0.f)
+                return nullptr;
+            if(color.empty())
+                color = "currentColor";
+            lengths.resize(name == "blur" ? 1 : 3, 0.f);
+            const auto deviation = std::to_string(std::max(0.f, lengths.back()));
+            filter->m_outset += 3.f * std::max(0.f, lengths.back()) + 1.f;
+            if(name == "blur") {
+                add(filter.get(), ElementID::FeGaussianBlur, {{PropertyID::StdDeviation, deviation}});
+            } else {
+                filter->m_outset += std::max(std::abs(lengths[0]), std::abs(lengths[1]));
+                add(filter.get(), ElementID::FeDropShadow, {{PropertyID::Dx, std::to_string(lengths[0])}, {PropertyID::Dy, std::to_string(lengths[1])},
+                    {PropertyID::StdDeviation, deviation}, {PropertyID::Flood_Color, color}});
+            }
+
+            continue;
+        }
+
+        if(name == "hue-rotate") {
+            SVGAngle angle(PropertyID::Unknown);
+            if(!arguments.empty() && (!angle.parse(arguments) || (angle.value() != 0.f && !IS_ALPHA(arguments.back()))))
+                return nullptr;
+            add(filter.get(), ElementID::FeColorMatrix, {{PropertyID::Type, "hueRotate"}, {PropertyID::Values, std::to_string(angle.value())}});
+            continue;
+        }
+
+        auto amount = 1.f;
+        if(!arguments.empty()) {
+            if(!parseNumber(arguments, amount))
+                return nullptr;
+            if(arguments == "%") {
+                amount /= 100.f;
+            } else if(!arguments.empty()) {
+                return nullptr;
+            }
+
+            if(amount < 0.f) {
+                return nullptr;
+            }
+        }
+
+        const auto limited = std::min(1.f, amount);
+        if(name == "saturate") {
+            add(filter.get(), ElementID::FeColorMatrix, {{PropertyID::Type, "saturate"}, {PropertyID::Values, std::to_string(amount)}});
+        } else if(name == "grayscale") {
+            add(filter.get(), ElementID::FeColorMatrix, {{PropertyID::Type, "saturate"}, {PropertyID::Values, std::to_string(1.f - limited)}});
+        } else if(name == "brightness") {
+            transfer(amount, 0.f);
+        } else if(name == "contrast") {
+            transfer(amount, 0.5f - 0.5f * amount);
+        } else if(name == "invert") {
+            transfer(1.f - 2.f * limited, limited);
+        } else if(name == "opacity") {
+            auto child = add(filter.get(), ElementID::FeComponentTransfer, {});
+            add(child, ElementID::FeFuncA, {{PropertyID::Type, "linear"}, {PropertyID::Slope, std::to_string(limited)}});
+        } else if(name == "sepia") {
+            const auto k = 1.f - limited;
+            const float matrix[] = {
+                0.393f + 0.607f * k, 0.769f - 0.769f * k, 0.189f - 0.189f * k, 0.f, 0.f,
+                0.349f - 0.349f * k, 0.686f + 0.314f * k, 0.168f - 0.168f * k, 0.f, 0.f,
+                0.272f - 0.272f * k, 0.534f - 0.534f * k, 0.131f + 0.869f * k, 0.f, 0.f,
+                0.f, 0.f, 0.f, 1.f, 0.f
+            };
+
+            std::string values;
+            for(auto value : matrix)
+                values += std::to_string(value) + ' ';
+            add(filter.get(), ElementID::FeColorMatrix, {{PropertyID::Type, "matrix"}, {PropertyID::Values, values}});
+        } else {
+            return nullptr;
+        }
+    }
+
+    return filter;
+}
+
 Rect SVGFilterElement::filterRegion(const SVGElement* element) const
 {
+    if(m_outset >= 0.f) {
+        auto region = element->strokeBoundingBox();
+        region.inflate(m_outset);
+        return region;
+    }
+
     LengthContext lengthContext(this, m_filterUnits.value());
     Rect region = {
         lengthContext.valueForLength(m_x),
@@ -1982,7 +2163,7 @@ SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVG
         auto element = toSVGElement(child);
         if(element == nullptr || !element->isFilterPrimitiveElement())
             continue;
-        Node node{static_cast<const SVGFilterPrimitiveElement*>(element), {}, Rect::Invalid};
+        Node node{static_cast<const SVGFilterPrimitiveElement*>(element), {}, m_region, Rect::Invalid};
         const auto previous = m_nodes.empty() ? kSourceGraphic : static_cast<int>(m_nodes.size()) - 1;
         for(const auto& name : node.element->inputNames()) {
             auto input = previous;
@@ -1997,6 +2178,16 @@ SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVG
             node.inputs.push_back(input);
         }
 
+        // By default a step covers what its inputs cover.
+        if(!node.inputs.empty() && element->id() != ElementID::FeTile
+            && std::all_of(node.inputs.begin(), node.inputs.end(), [](int input) { return input >= 0; })) {
+            node.region = Rect::Invalid;
+            for(auto input : node.inputs) {
+                node.region.unite(m_nodes[input].region);
+            }
+        }
+
+        node.region = node.element->subregion(node.region, m_bbox, m_primitiveUnits);
         const auto& result = element->getAttribute(PropertyID::Result);
         if(!result.empty())
             results[result] = static_cast<int>(m_nodes.size());
@@ -2123,7 +2314,7 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
             }
         }
 
-        context.userSubregion = node.element->subregion(m_region, m_bbox, m_primitiveUnits);
+        context.userSubregion = node.region;
         context.wholeSubregion = enclosingRect(context.transform.mapRect(context.userSubregion));
         auto needed = node.needed;
         needed.scale(m_scale);

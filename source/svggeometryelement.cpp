@@ -1,7 +1,9 @@
 #include "svggeometryelement.h"
 #include "svglayoutstate.h"
 #include "svgrenderstate.h"
+#include "svgparserutils.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace lunasvg {
@@ -53,12 +55,25 @@ void SVGGeometryElement::layoutElement(const SVGLayoutState& state)
     m_path.reset();
     m_markerPositions.clear();
     m_fillBoundingBox = updateShape(m_path);
+    m_paint_order = state.paint_order();
+    std::string_view pathLength(getAttribute(PropertyID::PathLength));
+    if(float value = 0.f; !m_strokeData.dashArray().empty() && parseNumber(pathLength, value) && value >= 0.f) {
+        const auto scale = value > 0.f ? m_path.length() / value : 0.f;
+        auto dashArray = m_strokeData.dashArray();
+        for(auto& dash : dashArray)
+            dash *= scale;
+        if(!(scale > 0.f))
+            dashArray.clear();
+        m_strokeData.setDashArray(std::move(dashArray));
+        m_strokeData.setDashOffset(m_strokeData.dashOffset() * scale);
+    }
+
     updateMarkerPositions(m_markerPositions, state);
 }
 
 void SVGGeometryElement::updateMarkerPositions(SVGMarkerPositionList& positions, const SVGLayoutState& state)
 {
-    if(m_path.isEmpty())
+    if(m_path.isEmpty() || !(id() == ElementID::Path || id() == ElementID::Line || id() == ElementID::Polyline || id() == ElementID::Polygon))
         return;
     auto markerStart = getMarker(state.marker_start());
     auto markerMid = getMarker(state.marker_mid());
@@ -149,14 +164,20 @@ void SVGGeometryElement::render(SVGRenderState& state) const
         newState->setColor(Color::White);
         newState->fillPath(m_path, m_clip_rule, newState.currentTransform());
     } else {
-        if(m_fill.applyPaint(newState))
-            newState->fillPath(m_path, m_fill_rule, newState.currentTransform());
-        if(m_stroke.applyPaint(newState)) {
-            newState->strokePath(m_path, m_strokeData, newState.currentTransform());
-        }
-
-        for(const auto& markerPosition : m_markerPositions) {
-            markerPosition.renderMarker(newState, m_strokeData.lineWidth());
+        for(auto phase : m_paint_order) {
+            if(phase == PaintPhase::Fill) {
+                if(m_fill.applyPaint(newState)) {
+                    newState->fillPath(m_path, m_fill_rule, newState.currentTransform());
+                }
+            } else if(phase == PaintPhase::Stroke) {
+                if(m_stroke.applyPaint(newState)) {
+                    newState->strokePath(m_path, m_strokeData, newState.currentTransform());
+                }
+            } else {
+                for(const auto& markerPosition : m_markerPositions) {
+                    markerPosition.renderMarker(newState, m_strokeData.lineWidth());
+                }
+            }
         }
     }
 
@@ -186,7 +207,7 @@ Rect SVGLineElement::updateShape(Path& path)
 
     path.moveTo(x1, y1);
     path.lineTo(x2, y2);
-    return Rect(x1, y1, x2 - x1, y2 - y1);
+    return Rect(std::min(x1, x2), std::min(y1, y2), std::abs(x2 - x1), std::abs(y2 - y1));
 }
 
 SVGRectElement::SVGRectElement(Document* document)
@@ -235,8 +256,8 @@ SVGEllipseElement::SVGEllipseElement(Document* document)
     : SVGGeometryElement(document, ElementID::Ellipse)
     , m_cx(PropertyID::Cx, LengthDirection::Horizontal, LengthNegativeMode::Allow)
     , m_cy(PropertyID::Cy, LengthDirection::Vertical, LengthNegativeMode::Allow)
-    , m_rx(PropertyID::Rx, LengthDirection::Diagonal, LengthNegativeMode::Forbid)
-    , m_ry(PropertyID::Ry, LengthDirection::Diagonal, LengthNegativeMode::Forbid)
+    , m_rx(PropertyID::Rx, LengthDirection::Horizontal, LengthNegativeMode::Forbid)
+    , m_ry(PropertyID::Ry, LengthDirection::Vertical, LengthNegativeMode::Forbid)
 {
     addProperty(m_cx);
     addProperty(m_cy);
@@ -249,6 +270,18 @@ Rect SVGEllipseElement::updateShape(Path& path)
     LengthContext lengthContext(this);
     auto rx = lengthContext.valueForLength(m_rx);
     auto ry = lengthContext.valueForLength(m_ry);
+    // A radius that is missing or not valid is the same as the other one.
+    auto isAuto = [this](PropertyID id) {
+        const auto& value = getAttribute(id);
+        return value.empty() || value == "auto" || value.front() == '-';
+    };
+
+    if(isAuto(PropertyID::Rx)) {
+        rx = ry;
+    } else if(isAuto(PropertyID::Ry)) {
+        ry = rx;
+    }
+
     if(rx <= 0.f || ry <= 0.f) {
         return Rect::Empty;
     }

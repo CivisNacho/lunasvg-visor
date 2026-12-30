@@ -47,6 +47,8 @@ public:
     void render(SVGRenderState& state) const override;
 
     const Path& path() const { return m_path; }
+    const SVGPaintServer& fill() const { return m_fill; }
+    const SVGPaintServer& stroke() const { return m_stroke; }
 
 private:
     Path m_path;
@@ -56,6 +58,7 @@ private:
     SVGPaintServer m_fill;
     SVGPaintServer m_stroke;
     SVGMarkerPositionList m_markerPositions;
+    PaintOrder m_paint_order = kDefaultPaintOrder;
 
     FillRule m_fill_rule = FillRule::NonZero;
     FillRule m_clip_rule = FillRule::NonZero;

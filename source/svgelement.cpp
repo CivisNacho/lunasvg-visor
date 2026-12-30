@@ -6,8 +6,18 @@
 #include "svgproperty.h"
 #include "svglayoutstate.h"
 #include "svgrenderstate.h"
+#include "svgparserutils.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 
 namespace lunasvg {
 
@@ -66,8 +76,10 @@ ElementID elementid(const std::string_view& name)
         {"stop", ElementID::Stop},
         {"style", ElementID::Style},
         {"svg", ElementID::Svg},
+        {"switch", ElementID::Switch},
         {"symbol", ElementID::Symbol},
         {"text", ElementID::Text},
+        {"textPath", ElementID::TextPath},
         {"tspan", ElementID::Tspan},
         {"use", ElementID::Use}
     };
@@ -106,7 +118,8 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
     case ElementID::Path:
         return std::make_unique<SVGPathElement>(document);
     case ElementID::G:
-        return std::make_unique<SVGGElement>(document);
+    case ElementID::Switch:
+        return std::make_unique<SVGGElement>(document, id);
     case ElementID::Rect:
         return std::make_unique<SVGRectElement>(document);
     case ElementID::Circle:
@@ -146,6 +159,8 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
         return std::make_unique<SVGTextElement>(document);
     case ElementID::Tspan:
         return std::make_unique<SVGTSpanElement>(document);
+    case ElementID::TextPath:
+        return std::make_unique<SVGTextPathElement>(document);
     case ElementID::Filter:
         return std::make_unique<SVGFilterElement>(document);
     case ElementID::FeBlend:
@@ -264,8 +279,57 @@ static bool resolveVariables(std::string& value)
     return !value.empty();
 }
 
+// Sets the properties that a shorthand stands for.
+static bool setFont(SVGElement* element, int specificity, std::string_view input)
+{
+    std::string style("normal"), weight("normal"), size;
+    while(skipOptionalSpaces(input)) {
+        size_t count = 0;
+        while(count < input.length() && !IS_WS(input[count]))
+            ++count;
+        auto word = input.substr(0, count);
+        input.remove_prefix(count);
+        if(word == "italic" || word == "oblique") {
+            style.assign(word);
+        } else if(word == "bold" || word == "bolder" || word == "lighter" || (word.length() == 3 && word.substr(1) == "00")) {
+            weight.assign(word);
+        } else if(word != "normal" && word != "small-caps") {
+            auto slash = word.find('/');
+            size.assign(word.substr(0, slash));
+            if(slash != std::string_view::npos && slash + 1 == word.length() && skipOptionalSpaces(input)) { // 12px/ 1.5
+                while(!input.empty() && !IS_WS(input.front()))
+                    input.remove_prefix(1);
+            } else if(skipOptionalSpaces(input) && skipDelimiter(input, '/')) { // 12px / 1.5
+                skipOptionalSpaces(input);
+                while(!input.empty() && !IS_WS(input.front())) {
+                    input.remove_prefix(1);
+                }
+            }
+
+            break;
+        }
+    }
+
+    stripLeadingAndTrailingSpaces(input);
+    if(size.empty() || input.empty())
+        return false;
+    element->setAttribute(specificity, PropertyID::Font_Style, style);
+    element->setAttribute(specificity, PropertyID::Font_Weight, weight);
+    element->setAttribute(specificity, PropertyID::Font_Size, size);
+    element->setAttribute(specificity, PropertyID::Font_Family, std::string(input));
+    return true;
+}
+
 bool SVGElement::setAttribute(int specificity, PropertyID id, const std::string& value)
 {
+    if(id == PropertyID::Font)
+        return setFont(this, specificity, value);
+    if(id == PropertyID::Marker) {
+        setAttribute(specificity, PropertyID::Marker_Start, value);
+        setAttribute(specificity, PropertyID::Marker_Mid, value);
+        return setAttribute(specificity, PropertyID::Marker_End, value);
+    }
+
     if(value.find("var(--") != std::string::npos) {
         auto resolved = value;
         return resolveVariables(resolved) && setAttribute(specificity, id, resolved);
@@ -536,8 +600,84 @@ std::unique_ptr<SVGNode> SVGElement::clone(bool deep) const
     return element;
 }
 
+// Languages of the user, the preferred one first.
+static const std::vector<std::string>& preferredLanguages()
+{
+    static const std::vector<std::string> languages = [] {
+        std::vector<std::string> result;
+#ifdef _WIN32
+        ULONG count = 0, length = 0;
+        if(GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &length) && length > 0) {
+            std::vector<wchar_t> buffer(length);
+            if(GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, buffer.data(), &length)) {
+                for(auto name = buffer.data(); *name; name += wcslen(name) + 1) {
+                    result.emplace_back(name, name + wcslen(name));
+                }
+            }
+        }
+#endif
+        if(result.empty())
+            result.emplace_back("en");
+        return result;
+    }();
+
+    return languages;
+}
+
+static bool matchesLanguage(std::string_view input)
+{
+    while(skipSeparators(input)) {
+        size_t count = 0;
+        while(count < input.length() && input[count] != ',' && !IS_WS(input[count]))
+            ++count;
+        auto value = input.substr(0, count);
+        input.remove_prefix(count);
+        for(std::string_view language : preferredLanguages()) {
+            auto length = std::min(value.length(), language.length());
+            auto sameCase = [](char a, char b) { return (a | 0x20) == (b | 0x20); };
+            if(length > 0 && std::equal(value.begin(), value.begin() + length, language.begin(), sameCase)
+                && (value.length() == length || value[length] == '-') && (language.length() == length || language[length] == '-')) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static bool passesConditions(const SVGElement* element)
+{
+    if(auto attribute = element->findAttribute(PropertyID::SystemLanguage); attribute && !matchesLanguage(attribute->value()))
+        return false;
+    return !element->hasAttribute(PropertyID::RequiredExtensions) || element->getAttribute(PropertyID::RequiredExtensions).empty();
+}
+
+constexpr int kConditionSpecificity = 0x100000;
+
+void SVGGElement::build()
+{
+    if(id() == ElementID::Switch) {
+        // Only the first child that meets its conditions is drawn. The rest stay, because something can refer to them.
+        auto found = false;
+        for(const auto& child : children()) {
+            auto element = toSVGElement(child);
+            if(element == nullptr)
+                continue;
+            if(found || !passesConditions(element)) {
+                element->setAttribute(kConditionSpecificity, PropertyID::Display, "none");
+            } else {
+                found = true;
+            }
+        }
+    }
+
+    SVGGraphicsElement::build();
+}
+
 void SVGElement::build()
 {
+    if(!isRootElement() && !passesConditions(this))
+        setAttribute(kConditionSpecificity, PropertyID::Display, "none");
     for(const auto& child : m_children) {
         if(auto element = toSVGElement(child)) {
             element->build();
@@ -550,7 +690,8 @@ void SVGElement::layoutElement(const SVGLayoutState& state)
     m_paintBoundingBox = Rect::Invalid;
     m_clipper = getClipper(state.clip_path());
     m_masker = getMasker(state.mask());
-    m_filter = getFilter(state.filter());
+    m_blend_mode = state.blend_mode();
+    m_isolated = state.isolated();
     m_opacity = state.opacity();
 
     m_font_size = state.font_size();
@@ -558,6 +699,18 @@ void SVGElement::layoutElement(const SVGLayoutState& state)
     m_overflow = state.overflow();
     m_visibility = state.visibility();
     m_pointer_events = state.pointer_events();
+
+    m_filter = getFilter(state.filter());
+    if(m_filter_functions != state.filter_functions()) {
+        m_filter_functions = state.filter_functions();
+        m_function_filter = m_filter_functions.empty() ? nullptr : SVGFilterElement::createFromFunctions(this, m_filter_functions);
+    }
+
+    if(m_function_filter) {
+        SVGLayoutState parentState(state);
+        m_function_filter->layout(parentState);
+        m_filter = static_cast<const SVGFilterElement*>(m_function_filter.get());
+    }
 }
 
 void SVGElement::layoutChildren(SVGLayoutState& state)
@@ -682,7 +835,22 @@ bool SVGPaintServer::applyPaint(SVGRenderState& state) const
 {
     if(!isRenderable())
         return false;
-    if(m_element) return m_element->applyPaint(state, m_opacity);
+    if(m_context != Context::None) {
+        const SVGRenderState* current = &state;
+        while(current && !(current->element() && current->element()->id() == ElementID::Marker))
+            current = current->parent();
+        current = current ? current->parent() : nullptr;
+        if(current == nullptr || current->element() == nullptr || !current->element()->isGeometryElement())
+            return false;
+        auto element = static_cast<const SVGGeometryElement*>(current->element());
+        const auto& paint = m_context == Context::Fill ? element->fill() : element->stroke();
+        return paint.m_context == Context::None && paint.applyPaint(state);
+    }
+
+    if(m_element && m_element->applyPaint(state, m_opacity))
+        return true;
+    if(m_color.alpha() == 0)
+        return false;
     state->setColor(m_color.colorWithAlpha(m_opacity));
     return true;
 }
@@ -694,8 +862,71 @@ SVGGraphicsElement::SVGGraphicsElement(Document* document, ElementID id)
     addProperty(m_transform);
 }
 
+void SVGGraphicsElement::layoutElement(const SVGLayoutState& state)
+{
+    SVGElement::layoutElement(state);
+    m_hasTransformOrigin = hasAttribute(PropertyID::Transform_Origin) || hasAttribute(PropertyID::Transform_Box);
+}
+
+Transform SVGGraphicsElement::localTransform() const
+{
+    if(!m_hasTransformOrigin)
+        return m_transform.value();
+    std::string_view origin(getAttribute(PropertyID::Transform_Origin));
+    std::string_view boxName(getAttribute(PropertyID::Transform_Box));
+    if(boxName == "fill-box" || boxName == "content-box" || boxName == "stroke-box" || boxName == "border-box") {
+        return transformAround(boxName == "stroke-box" || boxName == "border-box" ? strokeBoundingBox() : fillBoundingBox(), origin);
+    }
+
+    auto size = currentViewportSize();
+    return transformAround(Rect(0.f, 0.f, size.w, size.h), origin);
+}
+
+Transform SVGGraphicsElement::transformAround(const Rect& box, std::string_view input) const
+{
+    // Up to two words: keywords, lengths or percentages. A keyword of the other axis swaps them.
+    std::vector<std::string_view> words;
+    while(skipSeparators(input) && words.size() < 2) {
+        size_t count = 0;
+        while(count < input.length() && input[count] != ',' && !IS_WS(input[count]))
+            ++count;
+        words.push_back(input.substr(0, count));
+        input.remove_prefix(count);
+    }
+
+    auto isVertical = [](const std::string_view& word) { return word == "top" || word == "bottom"; };
+    auto isHorizontal = [](const std::string_view& word) { return word == "left" || word == "right"; };
+    if(words.size() == 1)
+        words.push_back("center");
+    if(words.size() == 2 && (isVertical(words[0]) || isHorizontal(words[1])))
+        std::swap(words[0], words[1]);
+    LengthContext lengthContext(this);
+    auto offset = [&](const std::string_view& word, float extent) {
+        if(word == "left" || word == "top")
+            return 0.f;
+        if(word == "center")
+            return extent / 2.f;
+        if(word == "right" || word == "bottom")
+            return extent;
+        Length length;
+        if(!length.parse(word, LengthNegativeMode::Allow))
+            return 0.f;
+        if(length.units() == LengthUnits::Percent)
+            return length.value() * extent / 100.f;
+        return lengthContext.valueForLength(length, LengthDirection::Diagonal);
+    };
+
+    const auto x = box.x + (words.empty() ? 0.f : offset(words[0], box.w));
+    const auto y = box.y + (words.empty() ? 0.f : offset(words[1], box.h));
+    return Transform::translated(x, y) * m_transform.value() * Transform::translated(-x, -y);
+}
+
 SVGPaintServer SVGGraphicsElement::getPaintServer(const Paint& paint, float opacity) const
 {
+    if(paint.id() == kContextFill)
+        return SVGPaintServer(SVGPaintServer::Context::Fill, opacity);
+    if(paint.id() == kContextStroke)
+        return SVGPaintServer(SVGPaintServer::Context::Stroke, opacity);
     if(paint.isNone())
         return SVGPaintServer();
     if(auto element = getPainter(paint.id()))
@@ -743,9 +974,21 @@ Transform SVGSVGElement::localTransform() const
         lengthContext.valueForLength(m_height)
     };
 
-    if(isRootElement())
-        return viewBoxToViewTransform(viewportRect.size());
+    if(isRootElement()) {
+        auto transform = viewBoxToViewTransform(viewportRect.size());
+        if(!hasAttribute(PropertyID::Transform))
+            return transform;
+        std::string_view origin(getAttribute(PropertyID::Transform_Origin));
+        return transformAround(Rect(0.f, 0.f, viewportRect.w, viewportRect.h), origin.empty() ? "center" : origin) * transform;
+    }
+
     return SVGGraphicsElement::localTransform() * Transform::translated(viewportRect.x, viewportRect.y) * viewBoxToViewTransform(viewportRect.size());
+}
+
+void SVGSVGElement::layoutElement(const SVGLayoutState& state)
+{
+    m_background_color = state.background_color();
+    SVGGraphicsElement::layoutElement(state);
 }
 
 void SVGSVGElement::render(SVGRenderState& state) const
@@ -763,6 +1006,13 @@ void SVGSVGElement::render(SVGRenderState& state) const
     SVGBlendInfo blendInfo(this);
     SVGRenderState newState(this, state, localTransform());
     newState.beginGroup(blendInfo);
+    if(isRootElement() && m_background_color.alpha() > 0) {
+        Path path;
+        path.addRect(newState->extents());
+        newState->setColor(m_background_color);
+        newState->fillPath(path, FillRule::NonZero, Transform::Identity);
+    }
+
     if(isOverflowHidden())
         newState->clipRect(getClipRect(viewportSize), FillRule::NonZero, newState.currentTransform());
     renderChildren(newState);
@@ -902,6 +1152,7 @@ inline bool isDisallowedElement(const SVGElement* element)
     case ElementID::Polyline:
     case ElementID::Rect:
     case ElementID::Svg:
+    case ElementID::Switch:
     case ElementID::Symbol:
     case ElementID::Text:
     case ElementID::Tspan:
@@ -963,14 +1214,33 @@ SVGImageElement::SVGImageElement(Document* document)
 Rect SVGImageElement::fillBoundingBox() const
 {
     LengthContext lengthContext(this);
-    const Rect viewportRect = {
+    Rect viewportRect = {
         lengthContext.valueForLength(m_x),
         lengthContext.valueForLength(m_y),
         lengthContext.valueForLength(m_width),
         lengthContext.valueForLength(m_height)
     };
 
+    // The size that is missing comes from the image.
+    const auto hasWidth = hasAttribute(PropertyID::Width) && getAttribute(PropertyID::Width) != "auto";
+    const auto hasHeight = hasAttribute(PropertyID::Height) && getAttribute(PropertyID::Height) != "auto";
+    const auto size = imageSize();
+    if(size.w > 0.f && size.h > 0.f && !(hasWidth && hasHeight)) {
+        if(!hasWidth)
+            viewportRect.w = hasHeight ? viewportRect.h * size.w / size.h : size.w;
+        if(!hasHeight) {
+            viewportRect.h = hasWidth ? viewportRect.w * size.h / size.w : size.h;
+        }
+    }
+
     return viewportRect;
+}
+
+Size SVGImageElement::imageSize() const
+{
+    if(m_document)
+        return Size(m_document->width(), m_document->height());
+    return Size(static_cast<float>(m_image.width()), static_cast<float>(m_image.height()));
 }
 
 Rect SVGImageElement::strokeBoundingBox() const
@@ -980,10 +1250,10 @@ Rect SVGImageElement::strokeBoundingBox() const
 
 void SVGImageElement::render(SVGRenderState& state) const
 {
-    if(m_image.isNull() || isDisplayNone() || isVisibilityHidden())
+    if((m_image.isNull() && !m_document) || isDisplayNone() || isVisibilityHidden())
         return;
     Rect dstRect(fillBoundingBox());
-    Rect srcRect(0, 0, m_image.width(), m_image.height());
+    Rect srcRect(0, 0, imageSize().w, imageSize().h);
     if(dstRect.isEmpty() || srcRect.isEmpty())
         return;
     m_preserveAspectRatio.transformRect(dstRect, srcRect);
@@ -991,8 +1261,68 @@ void SVGImageElement::render(SVGRenderState& state) const
     SVGBlendInfo blendInfo(this);
     SVGRenderState newState(this, state, localTransform());
     newState.beginGroup(blendInfo);
-    newState->drawImage(m_image, dstRect, srcRect, newState.currentTransform());
+    if(m_document) {
+        auto transform = newState.currentTransform();
+        newState->save();
+        newState->clipRect(dstRect, FillRule::NonZero, transform);
+        transform.translate(dstRect.x, dstRect.y);
+        transform.scale(dstRect.w / srcRect.w, dstRect.h / srcRect.h);
+        transform.translate(-srcRect.x, -srcRect.y);
+        SVGRenderState imageState(nullptr, nullptr, transform, SVGRenderMode::Painting, newState.canvas());
+        m_document->rootElement()->render(imageState);
+        newState->restore();
+    } else {
+        newState->drawImage(m_image, dstRect, srcRect, newState.currentTransform());
+    }
+
     newState.endGroup(blendInfo);
+}
+
+// data:image/svg+xml, in base64 or with percent signs.
+static std::unique_ptr<Document> loadDocumentResource(const std::string& href)
+{
+    auto comma = href.find(',');
+    if(href.compare(0, 5, "data:") != 0 || comma == std::string::npos)
+        return nullptr;
+    const auto type = href.substr(0, comma);
+    if(type.find("image/svg+xml") == std::string::npos)
+        return nullptr;
+    std::string content;
+    if(type.find(";base64") != std::string::npos) {
+        uint32_t bits = 0;
+        int count = 0;
+        for(auto i = comma + 1; i < href.length() && href[i] != '='; ++i) {
+            const auto c = href[i];
+            int value = 0;
+            if(c >= 'A' && c <= 'Z') value = c - 'A';
+            else if(c >= 'a' && c <= 'z') value = c - 'a' + 26;
+            else if(c >= '0' && c <= '9') value = c - '0' + 52;
+            else if(c == '+' || c == '-') value = 62;
+            else if(c == '/' || c == '_') value = 63;
+            else continue;
+            bits = (bits << 6) | value;
+            count += 6;
+            if(count >= 8) {
+                count -= 8;
+                content.push_back(static_cast<char>((bits >> count) & 0xFF));
+            }
+        }
+    } else {
+        auto digit = [](char c) { return IS_NUM(c) ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1; };
+        for(auto i = comma + 1; i < href.length(); ++i) {
+            if(href[i] == '%' && i + 2 < href.length() && digit(href[i + 1]) >= 0 && digit(href[i + 2]) >= 0) {
+                content.push_back(static_cast<char>(digit(href[i + 1]) * 16 + digit(href[i + 2])));
+                i += 2;
+            } else {
+                content.push_back(href[i]);
+            }
+        }
+    }
+
+    auto document = Document::loadFromData(content);
+    if(document)
+        document->updateLayout();
+    return document;
 }
 
 Bitmap loadImageResource(const std::string& href)
@@ -1012,7 +1342,8 @@ Bitmap loadImageResource(const std::string& href)
 void SVGImageElement::parseAttribute(PropertyID id, const std::string& value)
 {
     if(id == PropertyID::Href) {
-        m_image = loadImageResource(value);
+        m_document = loadDocumentResource(value);
+        m_image = m_document ? Bitmap() : loadImageResource(value);
     } else {
         SVGGraphicsElement::parseAttribute(id, value);
     }
@@ -1024,8 +1355,8 @@ SVGSymbolElement::SVGSymbolElement(Document* document)
 {
 }
 
-SVGGElement::SVGGElement(Document* document)
-    : SVGGraphicsElement(document, ElementID::G)
+SVGGElement::SVGGElement(Document* document, ElementID id)
+    : SVGGraphicsElement(document, id)
 {
 }
 

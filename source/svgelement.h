@@ -129,8 +129,10 @@ enum class ElementID : uint8_t {
     Stop,
     Style,
     Svg,
+    Switch,
     Symbol,
     Text,
+    TextPath,
     Tspan,
     Use
 };
@@ -227,6 +229,8 @@ public:
     const SVGMaskElement* masker() const { return m_masker; }
     const SVGFilterElement* filter() const { return m_filter; }
     float opacity() const { return m_opacity; }
+    const std::string& blendMode() const { return m_blend_mode; }
+    bool isIsolated() const { return m_isolated; }
 
     bool isElement() const final { return true; }
 
@@ -235,9 +239,14 @@ private:
     const SVGClipPathElement* m_clipper = nullptr;
     const SVGMaskElement* m_masker = nullptr;
     const SVGFilterElement* m_filter = nullptr;
+    // Filter made from the functions of CSS, and the text it comes from.
+    std::shared_ptr<SVGElement> m_function_filter;
+    std::string m_filter_functions;
+    std::string m_blend_mode;
+    bool m_isolated = false;
     float m_opacity = 1.f;
 
-    float m_font_size = 12.f;
+    float m_font_size = 16.f;
     Display m_display = Display::Inline;
     Overflow m_overflow = Overflow::Visible;
     Visibility m_visibility = Visibility::Visible;
@@ -317,7 +326,14 @@ public:
         : m_element(element), m_color(color), m_opacity(opacity)
     {}
 
-    bool isRenderable() const { return m_opacity > 0.f && (m_element || m_color.alpha() > 0); }
+    enum class Context : uint8_t { None, Fill, Stroke };
+
+    // The paint of the element that a marker is drawn for.
+    SVGPaintServer(Context context, float opacity)
+        : m_opacity(opacity), m_context(context)
+    {}
+
+    bool isRenderable() const { return m_opacity > 0.f && (m_element || m_color.alpha() > 0 || m_context != Context::None); }
 
     const SVGPaintElement* element() const { return m_element; }
     const Color& color() const { return  m_color; }
@@ -329,6 +345,7 @@ private:
     const SVGPaintElement* m_element = nullptr;
     Color m_color = Color::Transparent;
     float m_opacity = 0.f;
+    Context m_context = Context::None;
 };
 
 class SVGGraphicsElement : public SVGElement {
@@ -338,18 +355,26 @@ public:
     bool isGraphicsElement() const final { return true; }
 
     const SVGTransform& transform() const { return m_transform; }
-    Transform localTransform() const override { return m_transform.value(); }
+    Transform localTransform() const override;
+    void layoutElement(const SVGLayoutState& state) override;
 
     SVGPaintServer getPaintServer(const Paint& paint, float opacity) const;
     StrokeData getStrokeData(const SVGLayoutState& state) const;
 
+protected:
+    // The transform with its origin at a point of a box, in the syntax of transform-origin.
+    Transform transformAround(const Rect& box, std::string_view origin) const;
+
 private:
     SVGTransform m_transform;
+    bool m_hasTransformOrigin = false;
 };
 
 class SVGSVGElement : public SVGGraphicsElement, public SVGFitToViewBox {
 public:
     SVGSVGElement(Document* document);
+
+    void layoutElement(const SVGLayoutState& state) override;
 
     const SVGLength& x() const { return m_x; }
     const SVGLength& y() const { return m_y; }
@@ -360,6 +385,7 @@ public:
     void render(SVGRenderState& state) const override;
 
 private:
+    Color m_background_color = Color::Transparent;
     SVGLength m_x;
     SVGLength m_y;
     SVGLength m_width;
@@ -431,12 +457,14 @@ public:
     void parseAttribute(PropertyID id, const std::string& value) final;
 
 private:
+    Size imageSize() const;
     SVGLength m_x;
     SVGLength m_y;
     SVGLength m_width;
     SVGLength m_height;
     SVGPreserveAspectRatio m_preserveAspectRatio;
     Bitmap m_image;
+    std::unique_ptr<Document> m_document; // an SVG inside this one
 };
 
 class SVGSymbolElement final : public SVGGraphicsElement, public SVGFitToViewBox {
@@ -446,7 +474,9 @@ public:
 
 class SVGGElement final : public SVGGraphicsElement {
 public:
-    SVGGElement(Document* document);
+    SVGGElement(Document* document, ElementID id = ElementID::G);
+
+    void build() final;
 
     void render(SVGRenderState& state) const final;
 };

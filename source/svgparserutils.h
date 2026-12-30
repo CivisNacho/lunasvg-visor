@@ -57,6 +57,14 @@ constexpr bool skipOptionalSpacesOrComma(std::string_view& input)
     return skipOptionalSpacesOrDelimiter(input, ',');
 }
 
+// Any number of spaces and commas, or none. Returns whether something is left.
+constexpr bool skipSeparators(std::string_view& input)
+{
+    while(!input.empty() && (IS_WS(input.front()) || input.front() == ','))
+        input.remove_prefix(1);
+    return !input.empty();
+}
+
 constexpr bool skipDelimiterAndOptionalSpaces(std::string_view& input, char delimiter)
 {
     if(!input.empty() && input.front() == delimiter) {

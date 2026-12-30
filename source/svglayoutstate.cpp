@@ -2,14 +2,62 @@
 #include "svgelement.h"
 #include "svgparserutils.h"
 
+#include <algorithm>
 #include <optional>
+#include <utility>
 
 namespace lunasvg {
 
+static bool startsWithIgnoringCase(const std::string_view& input, const std::string_view& lowercase)
+{
+    if(input.length() < lowercase.length())
+        return false;
+    for(size_t i = 0; i < lowercase.length(); ++i) {
+        auto c = input[i];
+        if((c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) != lowercase[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static std::optional<Color> parseColorValue(std::string_view& input, const SVGLayoutState* state)
 {
-    if(skipString(input, "currentColor")) {
+    if(startsWithIgnoringCase(input, "currentcolor")) {
+        input.remove_prefix(12);
         return state->color();
+    }
+
+    // The current syntax of CSS, rgb(0 128 0 / 50%), in terms of the old one.
+    if(auto open = input.find('('), close = input.find(')'); open < close && close != std::string_view::npos
+        && (startsWithIgnoringCase(input, "rgb") || startsWithIgnoringCase(input, "hsl"))
+        && input.substr(open, close - open).find(',') == std::string_view::npos) {
+        std::string arguments;
+        int count = 0;
+        auto rest = input.substr(open + 1, close - open - 1);
+        while(skipOptionalSpaces(rest)) {
+            if(skipDelimiter(rest, '/'))
+                continue;
+            if(count++ > 0)
+                arguments += ',';
+            while(!rest.empty() && !IS_WS(rest.front()) && rest.front() != '/') {
+                arguments += rest.front();
+                rest.remove_prefix(1);
+            }
+
+            if(arguments.length() > 3 && arguments.compare(arguments.length() - 3, 3, "deg") == 0) {
+                arguments.resize(arguments.length() - 3);
+            }
+        }
+
+        const auto name = startsWithIgnoringCase(input, "rgb") ? "rgb" : "hsl";
+        const auto converted = name + std::string(count > 3 ? "a(" : "(") + arguments + ")";
+        plutovg_color_t color;
+        if(plutovg_color_parse(&color, converted.data(), converted.length()) == 0)
+            return std::nullopt;
+        input.remove_prefix(close + 1);
+        return Color(plutovg_color_to_argb32(&color));
     }
 
     plutovg_color_t color;
@@ -68,6 +116,9 @@ static bool parseUrlValue(std::string_view& input, std::string& value)
             input.remove_prefix(1);
         }
 
+        while(!value.empty() && IS_WS(value.back()))
+            value.pop_back();
+
         break;
     } default:
         return false;
@@ -87,6 +138,8 @@ static std::string parseUrl(std::string_view input)
 static Paint parsePaint(std::string_view input, const SVGLayoutState* state, const Color& defaultValue)
 {
     std::string id;
+    if(input == "context-fill" || input == "context-stroke")
+        return Paint(input == "context-fill" ? kContextFill : kContextStroke, Color::Transparent);
     if(!parseUrlValue(input, id))
         return Paint(parseColorOrNone(input, state, defaultValue));
     if(skipOptionalSpaces(input))
@@ -156,7 +209,21 @@ static Length parseLengthOrNormal(std::string_view input)
 
 static float parseFontSize(std::string_view input, const SVGLayoutState* state)
 {
-    auto length = parseLength(input, LengthNegativeMode::Forbid, Length(12, LengthUnits::None));
+    static const std::pair<std::string_view, float> names[] = {
+        {"xx-small", 9.f}, {"x-small", 10.f}, {"small", 13.f}, {"medium", 16.f}, {"large", 18.f}, {"x-large", 24.f}, {"xx-large", 32.f}
+    };
+
+    for(const auto& [name, size] : names) {
+        if(input == name) {
+            return size;
+        }
+    }
+
+    if(input == "smaller")
+        return state->font_size() / 1.2f;
+    if(input == "larger")
+        return state->font_size() * 1.2f;
+    auto length = parseLength(input, LengthNegativeMode::Forbid, Length(state->font_size(), LengthUnits::None));
     if(length.units() == LengthUnits::Percent)
         return length.value() * state->font_size() / 100.f;
     if(length.units() == LengthUnits::Ex)
@@ -246,7 +313,64 @@ static FontWeight parseFontWeight(const std::string_view& input)
         {FontWeight::Bold, "900"}
     };
 
+    std::string_view number(input);
+    if(float value; parseNumber(number, value) && number.empty()) // variable fonts allow any weight
+        return value >= 600.f ? FontWeight::Bold : FontWeight::Normal;
     return parseEnumValue(input, entries, FontWeight::Normal);
+}
+
+static PaintOrder parsePaintOrder(std::string_view input)
+{
+    static const std::pair<std::string_view, PaintPhase> names[] = {
+        {"fill", PaintPhase::Fill}, {"stroke", PaintPhase::Stroke}, {"markers", PaintPhase::Markers}
+    };
+
+    PaintOrder order = kDefaultPaintOrder;
+    size_t count = 0;
+    auto add = [&](PaintPhase phase) {
+        if(std::find(order.begin(), order.begin() + count, phase) != order.begin() + count)
+            return false;
+        order[count++] = phase;
+        return true;
+    };
+
+    while(skipOptionalSpaces(input)) {
+        auto entry = std::find_if(std::begin(names), std::end(names), [&](const auto& name) { return skipString(input, name.first); });
+        if(entry == std::end(names) || !add(entry->second))
+            return kDefaultPaintOrder;
+    }
+
+    for(auto phase : kDefaultPaintOrder)
+        add(phase);
+    return order;
+}
+
+static int parseTextDecoration(std::string_view input)
+{
+    int lines = 0;
+    while(skipOptionalSpaces(input)) {
+        size_t count = 0;
+        while(count < input.length() && !IS_WS(input[count]))
+            ++count;
+        auto word = input.substr(0, count);
+        input.remove_prefix(count);
+        if(word == "underline") {
+            lines |= TextDecorationUnderline;
+        } else if(word == "overline") {
+            lines |= TextDecorationOverline;
+        } else if(word == "line-through") {
+            lines |= TextDecorationLineThrough;
+        } else if(word.find(',') != std::string_view::npos || word.find("line") != std::string_view::npos) {
+            return 0;
+        }
+    }
+
+    return lines;
+}
+
+static bool endsWithCurrentColor(const std::string_view& input)
+{
+    return input.length() >= 12 && startsWithIgnoringCase(input.substr(input.length() - 12), "currentcolor");
 }
 
 static FontStyle parseFontStyle(const std::string_view& input)
@@ -410,6 +534,10 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
     , m_element(element)
     , m_fill(parent.fill())
     , m_stroke(parent.stroke())
+    , m_fill_current(parent.m_fill_current)
+    , m_stroke_current(parent.m_stroke_current)
+    , m_paint_order(parent.paint_order())
+    , m_text_decoration(parent.text_decoration())
     , m_color(parent.color())
     , m_fill_opacity(parent.fill_opacity())
     , m_stroke_opacity(parent.stroke_opacity())
@@ -441,20 +569,67 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
     , m_marker_end(parent.marker_end())
     , m_font_family(parent.font_family())
 {
+    // The rest of the colors can refer to this one.
+    if(auto attribute = element->findAttribute(PropertyID::Color)) {
+        std::string_view input(attribute->value());
+        stripLeadingAndTrailingSpaces(input);
+        if(!input.empty() && input != "inherit") {
+            m_color = parseColor(input, this, m_color);
+        }
+    }
+
     for(const auto& attribute : element->attributes()) {
         std::string_view input(attribute.value());
         stripLeadingAndTrailingSpaces(input);
-        if(input.empty() || input.compare("inherit") == 0)
+        if(input.compare("inherit") == 0) {
+            switch(attribute.id()) {
+            case PropertyID::Stop_Color:
+                m_stop_color = parent.stop_color();
+                break;
+            case PropertyID::Stop_Opacity:
+                m_stop_opacity = parent.stop_opacity();
+                break;
+            case PropertyID::Flood_Color:
+                m_flood_color = parent.flood_color();
+                break;
+            case PropertyID::Flood_Opacity:
+                m_flood_opacity = parent.flood_opacity();
+                break;
+            case PropertyID::Opacity:
+                m_opacity = parent.opacity();
+                break;
+            default:
+                break;
+            }
+
+            continue;
+        }
+
+        if(input.empty())
             continue;
         switch(attribute.id()) {
         case PropertyID::Fill:
             m_fill = parsePaint(input, this, Color::Black);
+            m_fill_current = endsWithCurrentColor(input);
             break;
         case PropertyID::Stroke:
             m_stroke = parsePaint(input, this, Color::Transparent);
+            m_stroke_current = endsWithCurrentColor(input);
             break;
-        case PropertyID::Color:
-            m_color = parseColor(input, this, Color::Black);
+        case PropertyID::Background_Color:
+            m_background_color = parseColorOrNone(input, this, Color::Transparent);
+            break;
+        case PropertyID::Mix_Blend_Mode:
+            m_blend_mode = input == "normal" ? std::string_view() : input;
+            break;
+        case PropertyID::Isolation:
+            m_isolated = input == "isolate";
+            break;
+        case PropertyID::Paint_Order:
+            m_paint_order = parsePaintOrder(input);
+            break;
+        case PropertyID::Text_Decoration:
+            m_text_decoration |= parseTextDecoration(input);
             break;
         case PropertyID::Stop_Color:
             m_stop_color = parseColor(input, this, Color::Black);
@@ -472,7 +647,12 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             m_color_interpolation_filters_linear = input.compare("sRGB") != 0;
             break;
         case PropertyID::Filter:
-            m_filter = parseUrl(input);
+            if(std::string id; parseUrlValue(input, id)) {
+                m_filter = id;
+            } else if(input != "none") {
+                m_filter_functions.assign(input);
+            }
+
             break;
         case PropertyID::Opacity:
             m_opacity = parseNumberOrPercentage(input, true, 1.f);
@@ -585,6 +765,12 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
         default:
             break;
         }
+    }
+
+    if(m_fill_current)
+        m_fill = Paint(m_fill.id(), m_color);
+    if(m_stroke_current) {
+        m_stroke = Paint(m_stroke.id(), m_color);
     }
 }
 
