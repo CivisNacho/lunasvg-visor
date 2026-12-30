@@ -574,19 +574,49 @@ void Canvas::fillText(const std::u32string_view& text, const Font& font, const P
     plutovg_canvas_fill_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
 }
 
-void Canvas::strokeText(const std::u32string_view& text, float strokeWidth, const Font& font, const Point& origin, const Transform& transform)
+// The outlines of the glyphs end where they start, but plutovg leaves them open: that corner would have caps, not a join.
+static void traverseClosedGlyph(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int)
 {
+    auto path = static_cast<plutovg_path_t*>(closure);
+    switch(command) {
+    case PLUTOVG_PATH_COMMAND_MOVE_TO:
+        if(plutovg_path_get_elements(path, nullptr) > 0)
+            plutovg_path_close(path);
+        plutovg_path_move_to(path, points[0].x, points[0].y);
+        break;
+    case PLUTOVG_PATH_COMMAND_LINE_TO:
+        plutovg_path_line_to(path, points[0].x, points[0].y);
+        break;
+    case PLUTOVG_PATH_COMMAND_CUBIC_TO:
+        plutovg_path_cubic_to(path, points[0].x, points[0].y, points[1].x, points[1].y, points[2].x, points[2].y);
+        break;
+    case PLUTOVG_PATH_COMMAND_CLOSE:
+        plutovg_path_close(path);
+        break;
+    }
+}
+
+void Canvas::strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform)
+{
+    if(font.face().isNull() || font.size() <= 0.f)
+        return;
     plutovg_canvas_set_matrix(m_canvas, &m_translation);
     plutovg_canvas_transform(m_canvas, &transform.matrix());
-    plutovg_canvas_set_line_width(m_canvas, strokeWidth);
-    plutovg_canvas_set_miter_limit(m_canvas, 4.f);
-    plutovg_canvas_set_line_cap(m_canvas, PLUTOVG_LINE_CAP_BUTT);
-    plutovg_canvas_set_line_join(m_canvas, PLUTOVG_LINE_JOIN_MITER);
-    plutovg_canvas_set_dash_offset(m_canvas, 0.f);
-    plutovg_canvas_set_dash_array(m_canvas, nullptr, 0);
+    plutovg_canvas_set_line_width(m_canvas, strokeData.lineWidth());
+    plutovg_canvas_set_miter_limit(m_canvas, strokeData.miterLimit());
+    plutovg_canvas_set_line_cap(m_canvas, static_cast<plutovg_line_cap_t>(strokeData.lineCap()));
+    plutovg_canvas_set_line_join(m_canvas, static_cast<plutovg_line_join_t>(strokeData.lineJoin()));
+    plutovg_canvas_set_dash_offset(m_canvas, strokeData.dashOffset());
+    plutovg_canvas_set_dash_array(m_canvas, strokeData.dashArray().data(), strokeData.dashArray().size());
     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_canvas_set_font(m_canvas, font.face().get(), font.size());
-    plutovg_canvas_stroke_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
+    plutovg_path_t* path = plutovg_path_create();
+    auto x = origin.x;
+    for(auto codepoint : text)
+        x += plutovg_font_face_traverse_glyph_path(font.face().get(), font.size(), x, origin.y, codepoint, traverseClosedGlyph, path);
+    if(plutovg_path_get_elements(path, nullptr) > 0)
+        plutovg_path_close(path);
+    plutovg_canvas_stroke_path(m_canvas, path);
+    plutovg_path_destroy(path);
 }
 
 void Canvas::clipPath(const Path& path, FillRule clipRule, const Transform& transform)

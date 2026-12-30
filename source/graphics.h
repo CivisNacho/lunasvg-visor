@@ -522,7 +522,7 @@ public:
     void strokePath(const Path& path, const StrokeData& strokeData, const Transform& transform);
 
     void fillText(const std::u32string_view& text, const Font& font, const Point& origin, const Transform& transform);
-    void strokeText(const std::u32string_view& text, float strokeWidth, const Font& font, const Point& origin, const Transform& transform);
+    void strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform);
 
     void clipPath(const Path& path, FillRule clipRule, const Transform& transform);
     void clipRect(const Rect& rect, FillRule clipRule, const Transform& transform);

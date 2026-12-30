@@ -471,7 +471,7 @@ void SVGTextPositioningElement::layoutElement(const SVGLayoutState& state)
     SVGGraphicsElement::layoutElement(state);
 
     LengthContext lengthContext(this);
-    m_stroke_width = lengthContext.valueForLength(state.stroke_width(), LengthDirection::Diagonal);
+    m_strokeData = getStrokeData(state);
     m_letter_spacing = lengthContext.valueForLength(state.letter_spacing(), LengthDirection::Diagonal);
     m_word_spacing = lengthContext.valueForLength(state.word_spacing(), LengthDirection::Diagonal);
 
@@ -546,11 +546,10 @@ void SVGTextElement::render(SVGRenderState& state) const
         } else {
             const auto& fill = fragment.element->fill();
             const auto& stroke = fragment.element->stroke();
-            auto stroke_width = fragment.element->stroke_width();
             if(fill.applyPaint(newState))
                 newState->fillText(text, font, origin, transform);
             if(stroke.applyPaint(newState)) {
-                newState->strokeText(text, stroke_width, font, origin, transform);
+                newState->strokeText(text, fragment.element->strokeData(), font, origin, transform);
             }
         }
     }
@@ -567,7 +566,7 @@ Rect SVGTextElement::boundingBox(bool includeStroke) const
         auto fragmentTranform = Transform::rotated(fragment.angle, fragment.x, fragment.y) * fragment.lengthAdjustTransform;
         auto fragmentRect = Rect(fragment.x, fragment.y - font.ascent(), fragment.width, fragment.height);
         if(includeStroke && stroke.isRenderable())
-            fragmentRect.inflate(fragment.element->stroke_width() / 2.f);
+            fragmentRect.inflate(fragment.element->strokeData().lineWidth() / 2.f);
         boundingBox.unite(fragmentTranform.mapRect(fragmentRect));
     }
 
