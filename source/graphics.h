@@ -529,6 +529,7 @@ public:
 
     void drawImage(const Bitmap& image, const Rect& dstRect, const Rect& srcRect, const Transform& transform);
     void blendCanvas(const Canvas& canvas, BlendMode blendMode, float opacity);
+    void blendScaledCanvas(const Canvas& canvas, float scale, float opacity);
 
     void save();
     void restore();
@@ -550,6 +551,7 @@ public:
 private:
     Canvas(const Bitmap& bitmap);
     Canvas(int x, int y, int width, int height);
+    void drawSurface(const plutovg_surface_t* surface, const Rect& srcRect, const Rect& dstRect, const Transform& transform, float opacity);
     plutovg_surface_t* m_surface;
     plutovg_canvas_t* m_canvas;
     plutovg_matrix_t m_translation;

@@ -2,6 +2,8 @@
 #include "svglayoutstate.h"
 #include "svgrenderstate.h"
 
+#include <algorithm>
+#include <cmath>
 #include <set>
 
 namespace lunasvg {
@@ -287,11 +289,53 @@ bool SVGPatternElement::applyPaint(SVGRenderState& state, float opacity) const
         patternRect.h = patternRect.h * bbox.h;
     }
 
+    if(patternRect.isEmpty())
+        return false;
+
+    // A tile that covers much of the canvas is drawn in place, so that its size does not grow with the zoom.
+    auto tileTransform = state.currentTransform() * attributes.patternTransform();
+    if(plutovg_matrix_invert(&tileTransform.matrix(), nullptr)) {
+        auto visible = tileTransform.inverse().mapRect(state->extents());
+        auto left = std::floor((visible.x - patternRect.x) / patternRect.w);
+        auto top = std::floor((visible.y - patternRect.y) / patternRect.h);
+        auto columns = std::ceil((visible.right() - patternRect.x) / patternRect.w) - left;
+        auto rows = std::ceil((visible.bottom() - patternRect.y) / patternRect.h) - top;
+        if(columns * rows <= 4.f) {
+            auto tileImage = Canvas::create(state->extents());
+            for(int index = 0; index < static_cast<int>(columns * rows); ++index) {
+                auto contentTransform = tileTransform;
+                contentTransform.translate(patternRect.x + (left + index % static_cast<int>(columns)) * patternRect.w, patternRect.y + (top + index / static_cast<int>(columns)) * patternRect.h);
+                tileImage->save();
+                tileImage->clipRect(Rect(0, 0, patternRect.w, patternRect.h), FillRule::NonZero, contentTransform);
+                if(attributes.viewBox().isValid()) {
+                    contentTransform.multiply(attributes.preserveAspectRatio().getTransform(attributes.viewBox(), patternRect.size()));
+                } else if(attributes.patternContentUnits() == Units::ObjectBoundingBox) {
+                    auto bbox = state.fillBoundingBox();
+                    contentTransform.scale(bbox.w, bbox.h);
+                }
+
+                SVGRenderState tileState(this, &state, contentTransform, SVGRenderMode::Painting, tileImage);
+                patternContentElement->renderChildren(tileState);
+                tileImage->restore();
+            }
+
+            state->setTexture(*tileImage, TextureType::Plain, opacity, state.currentTransform().inverse() * Transform::translated(tileImage->x(), tileImage->y()));
+            return true;
+        }
+    }
+
     auto currentTransform = attributes.patternTransform() * state.currentTransform();
     auto xScale = currentTransform.xScale();
     auto yScale = currentTransform.yScale();
 
-    auto patternImage = Canvas::create(0, 0, patternRect.w * xScale, patternRect.h * yScale);
+    // The image holds the tile exactly; a fraction of a pixel left over would show as a seam between tiles.
+    constexpr auto kMaxTileSize = 4096.f;
+    auto patternWidth = std::clamp(std::ceil(patternRect.w * xScale), 1.f, kMaxTileSize);
+    auto patternHeight = std::clamp(std::ceil(patternRect.h * yScale), 1.f, kMaxTileSize);
+    xScale = patternWidth / patternRect.w;
+    yScale = patternHeight / patternRect.h;
+
+    auto patternImage = Canvas::create(0, 0, patternWidth, patternHeight);
     auto patternImageTransform = Transform::scaled(xScale, yScale);
 
     const auto& viewBoxRect = attributes.viewBox();

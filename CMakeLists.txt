@@ -62,7 +62,6 @@ set_target_properties(lunasvg PROPERTIES
 target_include_directories(lunasvg PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/source
-    ${CMAKE_CURRENT_SOURCE_DIR}/plutovg/source
 )
 
 target_include_directories(lunasvg PUBLIC

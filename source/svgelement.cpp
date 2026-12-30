@@ -30,6 +30,7 @@ ElementID elementid(const std::string_view& name)
         {"feDiffuseLighting", ElementID::FeDiffuseLighting},
         {"feDisplacementMap", ElementID::FeDisplacementMap},
         {"feDistantLight", ElementID::FeDistantLight},
+        {"feDropShadow", ElementID::FeDropShadow},
         {"feFlood", ElementID::FeFlood},
         {"feFuncA", ElementID::FeFuncA},
         {"feFuncB", ElementID::FeFuncB},
@@ -144,53 +145,35 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
         return std::make_unique<SVGTSpanElement>(document);
     case ElementID::Filter:
         return std::make_unique<SVGFilterElement>(document);
-    case ElementID::FeFlood:
-        return std::make_unique<SVGFeFloodElement>(document);
-    case ElementID::FeOffset:
-        return std::make_unique<SVGFeOffsetElement>(document);
-    case ElementID::FeMerge:
-        return std::make_unique<SVGFeMergeElement>(document);
-    case ElementID::FeMergeNode:
-        return std::make_unique<SVGFeMergeNodeElement>(document);
-    case ElementID::FeGaussianBlur:
-        return std::make_unique<SVGFeGaussianBlurElement>(document);
     case ElementID::FeBlend:
-        return std::make_unique<SVGFeBlendElement>(document);
     case ElementID::FeColorMatrix:
-        return std::make_unique<SVGFeColorMatrixElement>(document);
-    case ElementID::FeComposite:
-        return std::make_unique<SVGFeCompositeElement>(document);
     case ElementID::FeComponentTransfer:
-        return std::make_unique<SVGFeComponentTransferElement>(document);
-    case ElementID::FeFuncR:
-    case ElementID::FeFuncG:
-    case ElementID::FeFuncB:
-    case ElementID::FeFuncA:
-        return std::make_unique<SVGFeFuncElement>(document, id);
-    case ElementID::FeMorphology:
-        return std::make_unique<SVGFeMorphologyElement>(document);
-    case ElementID::FeTile:
-        return std::make_unique<SVGFeTileElement>(document);
-    case ElementID::FeImage:
-        return std::make_unique<SVGFeImageElement>(document);
-    case ElementID::FeTurbulence:
-        return std::make_unique<SVGFeTurbulenceElement>(document);
+    case ElementID::FeComposite:
     case ElementID::FeConvolveMatrix:
-        return std::make_unique<SVGFeConvolveMatrixElement>(document);
-    case ElementID::FeDisplacementMap:
-        return std::make_unique<SVGFeDisplacementMapElement>(document);
-    case ElementID::FeDistantLight:
-        return std::make_unique<SVGFeDistantLightElement>(document);
-    case ElementID::FePointLight:
-        return std::make_unique<SVGFePointLightElement>(document);
-    case ElementID::FeSpotLight:
-        return std::make_unique<SVGFeSpotLightElement>(document);
     case ElementID::FeDiffuseLighting:
-        return std::make_unique<SVGFeDiffuseLightingElement>(document);
+    case ElementID::FeDisplacementMap:
+    case ElementID::FeDropShadow:
+    case ElementID::FeFlood:
+    case ElementID::FeGaussianBlur:
+    case ElementID::FeImage:
+    case ElementID::FeMerge:
+    case ElementID::FeMorphology:
+    case ElementID::FeOffset:
     case ElementID::FeSpecularLighting:
-        return std::make_unique<SVGFeSpecularLightingElement>(document);
+    case ElementID::FeTile:
+    case ElementID::FeTurbulence:
+        return std::make_unique<SVGFilterPrimitiveElement>(document, id);
+    case ElementID::FeDistantLight:
+    case ElementID::FeFuncA:
+    case ElementID::FeFuncB:
+    case ElementID::FeFuncG:
+    case ElementID::FeFuncR:
+    case ElementID::FeMergeNode:
+    case ElementID::FePointLight:
+    case ElementID::FeSpotLight:
+        return std::make_unique<SVGFilterChildElement>(document, id);
     default:
-        break;
+        assert(false);
     }
 
     return nullptr;
@@ -378,7 +361,7 @@ Rect SVGElement::strokeBoundingBox() const
     auto strokeBoundingBox = Rect::Invalid;
     for(const auto& child : m_children) {
         if(auto element = toSVGElement(child); element && !element->isHiddenElement()) {
-            strokeBoundingBox.unite(element->localTransform().mapRect(element->strokeBoundingBox()));
+            strokeBoundingBox.unite(element->localTransform().mapRect(element->filteredBoundingBox()));
         }
     }
 
@@ -387,12 +370,17 @@ Rect SVGElement::strokeBoundingBox() const
     return strokeBoundingBox;
 }
 
+Rect SVGElement::filteredBoundingBox() const
+{
+    return m_filter ? m_filter->filterRegion(this) : strokeBoundingBox();
+}
+
 Rect SVGElement::paintBoundingBox() const
 {
     if(m_paintBoundingBox.isValid())
         return m_paintBoundingBox;
     m_paintBoundingBox = Rect::Empty;
-    m_paintBoundingBox = strokeBoundingBox();
+    m_paintBoundingBox = filteredBoundingBox();
     assert(m_paintBoundingBox.isValid());
     if(m_clipper) m_paintBoundingBox.intersect(m_clipper->clipBoundingBox(this));
     if(m_masker) m_paintBoundingBox.intersect(m_masker->maskBoundingBox(this));
@@ -423,7 +411,7 @@ SVGMaskElement* SVGElement::getMasker(const std::string_view& id) const
     return nullptr;
 }
 
-SVGFilterElement* SVGElement::getFilter(std::string_view id) const
+SVGFilterElement* SVGElement::getFilter(const std::string_view& id) const
 {
     auto element = rootElement()->getElementById(id);
     if(element && element->id() == ElementID::Filter)
@@ -589,30 +577,6 @@ bool SVGElement::isHiddenElement() const
     case ElementID::Pattern:
     case ElementID::Stop:
     case ElementID::Filter:
-    case ElementID::FeBlend:
-    case ElementID::FeColorMatrix:
-    case ElementID::FeComponentTransfer:
-    case ElementID::FeComposite:
-    case ElementID::FeConvolveMatrix:
-    case ElementID::FeDiffuseLighting:
-    case ElementID::FeDisplacementMap:
-    case ElementID::FeDistantLight:
-    case ElementID::FeFlood:
-    case ElementID::FeFuncA:
-    case ElementID::FeFuncB:
-    case ElementID::FeFuncG:
-    case ElementID::FeFuncR:
-    case ElementID::FeGaussianBlur:
-    case ElementID::FeImage:
-    case ElementID::FeMerge:
-    case ElementID::FeMergeNode:
-    case ElementID::FeMorphology:
-    case ElementID::FeOffset:
-    case ElementID::FePointLight:
-    case ElementID::FeSpecularLighting:
-    case ElementID::FeSpotLight:
-    case ElementID::FeTile:
-    case ElementID::FeTurbulence:
         return true;
     default:
         return false;
@@ -1004,7 +968,7 @@ void SVGImageElement::render(SVGRenderState& state) const
     newState.endGroup(blendInfo);
 }
 
-static Bitmap loadImageResource(const std::string& href)
+Bitmap loadImageResource(const std::string& href)
 {
     if(href.compare(0, 5, "data:") == 0) {
         std::string_view input(href);
@@ -1015,7 +979,7 @@ static Bitmap loadImageResource(const std::string& href)
         return plutovg_surface_load_from_image_base64(input.data(), input.length());
     }
 
-    return plutovg_surface_load_from_image_file(href.data());
+    return Bitmap();
 }
 
 void SVGImageElement::parseAttribute(PropertyID id, const std::string& value)
@@ -1159,7 +1123,7 @@ void SVGClipPathElement::applyClipMask(SVGRenderState& state) const
 {
     if(state.hasCycleReference(this))
         return;
-    auto maskImage = Canvas::create(state.currentTransform().mapRect(state.paintBoundingBox()));
+    auto maskImage = Canvas::create(state->extents());
     auto currentTransform = state.currentTransform() * localTransform();
     if(m_clipPathUnits.value() == Units::ObjectBoundingBox) {
         auto bbox = state.fillBoundingBox();
@@ -1300,7 +1264,7 @@ void SVGMaskElement::applyMask(SVGRenderState& state) const
 {
     if(state.hasCycleReference(this))
         return;
-    auto maskImage = Canvas::create(state.currentTransform().mapRect(state.paintBoundingBox()));
+    auto maskImage = Canvas::create(state->extents());
     maskImage->clipRect(maskRect(state.element()), FillRule::NonZero, state.currentTransform());
 
     auto currentTransform = state.currentTransform();

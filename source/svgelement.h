@@ -25,6 +25,7 @@ public:
     virtual bool isTextNode() const { return false; }
     virtual bool isElement() const { return false; }
     virtual bool isPaintElement() const { return false; }
+    virtual bool isFilterPrimitiveElement() const { return false; }
     virtual bool isGraphicsElement() const { return false; }
     virtual bool isGeometryElement() const { return false; }
     virtual bool isTextPositioningElement() const { return false; }
@@ -95,6 +96,7 @@ enum class ElementID : uint8_t {
     FeDiffuseLighting,
     FeDisplacementMap,
     FeDistantLight,
+    FeDropShadow,
     FeFlood,
     FeFuncA,
     FeFuncB,
@@ -184,11 +186,12 @@ public:
     virtual Rect fillBoundingBox() const;
     virtual Rect strokeBoundingBox() const;
     virtual Rect paintBoundingBox() const;
+    Rect filteredBoundingBox() const;
 
     SVGMarkerElement* getMarker(const std::string_view& id) const;
     SVGClipPathElement* getClipper(const std::string_view& id) const;
     SVGMaskElement* getMasker(const std::string_view& id) const;
-    SVGFilterElement* getFilter(std::string_view id) const;
+    SVGFilterElement* getFilter(const std::string_view& id) const;
     SVGPaintElement* getPainter(const std::string_view& id) const;
 
     SVGElement* elementFromPoint(float x, float y);
@@ -407,6 +410,9 @@ private:
     SVGLength m_width;
     SVGLength m_height;
 };
+
+// Only images embedded in the document are loaded.
+Bitmap loadImageResource(const std::string& href);
 
 class SVGImageElement final : public SVGGraphicsElement {
 public:

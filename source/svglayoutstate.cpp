@@ -435,6 +435,7 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
     , m_visibility(parent.visibility())
     , m_overflow(element->isRootElement() ? Overflow::Visible : Overflow::Hidden)
     , m_pointer_events(parent.pointer_events())
+    , m_color_interpolation_filters_linear(parent.color_interpolation_filters_linear())
     , m_marker_start(parent.marker_start())
     , m_marker_mid(parent.marker_mid())
     , m_marker_end(parent.marker_end())
@@ -457,6 +458,21 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             break;
         case PropertyID::Stop_Color:
             m_stop_color = parseColor(input, this, Color::Black);
+            break;
+        case PropertyID::Flood_Color:
+            m_flood_color = parseColor(input, this, Color::Black);
+            break;
+        case PropertyID::Flood_Opacity:
+            m_flood_opacity = parseNumberOrPercentage(input, true, 1.f);
+            break;
+        case PropertyID::Lighting_Color:
+            m_lighting_color = parseColor(input, this, Color::White);
+            break;
+        case PropertyID::Color_Interpolation_Filters:
+            m_color_interpolation_filters_linear = input.compare("sRGB") != 0;
+            break;
+        case PropertyID::Filter:
+            m_filter = parseUrl(input);
             break;
         case PropertyID::Opacity:
             m_opacity = parseNumberOrPercentage(input, true, 1.f);
@@ -553,9 +569,6 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             break;
         case PropertyID::Clip_Path:
             m_clip_path = parseUrl(input);
-            break;
-        case PropertyID::Filter:
-            m_filter = parseUrl(input);
             break;
         case PropertyID::Marker_Start:
             m_marker_start = parseUrl(input);

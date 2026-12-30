@@ -5,6 +5,8 @@
 
 namespace lunasvg {
 
+class SVGFilterOperation;
+
 enum class SVGRenderMode {
     Painting,
     Clipping
@@ -13,10 +15,6 @@ enum class SVGRenderMode {
 class SVGBlendInfo {
 public:
     explicit SVGBlendInfo(const SVGElement* element);
-    SVGBlendInfo(const SVGClipPathElement* clipper, const SVGMaskElement* masker, const SVGFilterElement* filter, float opacity)
-        : m_clipper(clipper), m_masker(masker), m_filter(filter), m_opacity(opacity)
-    {}
-
     bool requiresCompositing(SVGRenderMode mode) const;
     const SVGClipPathElement* clipper() const { return m_clipper; }
     const SVGMaskElement* masker() const { return m_masker; }
@@ -61,9 +59,10 @@ public:
 private:
     const SVGElement* m_element;
     const SVGRenderState* m_parent;
-    const Transform m_currentTransform;
+    Transform m_currentTransform;
     const SVGRenderMode m_mode;
     std::shared_ptr<Canvas> m_canvas;
+    std::shared_ptr<SVGFilterOperation> m_filterOperation;
 };
 
 } // namespace lunasvg

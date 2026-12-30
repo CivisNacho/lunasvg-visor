@@ -18,9 +18,12 @@ public:
 
     const Color& color() const { return m_color; }
     const Color& stop_color() const { return m_stop_color; }
+    const Color& flood_color() const { return m_flood_color; }
+    const Color& lighting_color() const { return m_lighting_color; }
 
     float opacity() const { return m_opacity; }
     float stop_opacity() const { return m_stop_opacity; }
+    float flood_opacity() const { return m_flood_opacity; }
     float fill_opacity() const { return m_fill_opacity; }
     float stroke_opacity() const { return m_stroke_opacity; }
     float stroke_miterlimit() const { return m_stroke_miterlimit; }
@@ -57,6 +60,7 @@ public:
     Overflow overflow() const { return m_overflow; }
     PointerEvents pointer_events() const { return m_pointer_events; }
     MaskType mask_type() const { return m_mask_type; }
+    bool color_interpolation_filters_linear() const { return m_color_interpolation_filters_linear; }
 
     const std::string& mask() const { return m_mask; }
     const std::string& clip_path() const { return m_clip_path; }
@@ -77,11 +81,14 @@ private:
 
     Color m_color = Color::Black;
     Color m_stop_color = Color::Black;
+    Color m_flood_color = Color::Black;
+    Color m_lighting_color = Color::White;
 
     float m_opacity = 1.f;
     float m_fill_opacity = 1.f;
     float m_stroke_opacity = 1.f;
     float m_stop_opacity = 1.f;
+    float m_flood_opacity = 1.f;
     float m_stroke_miterlimit = 4.f;
     float m_font_size = 12.f;
 
@@ -116,6 +123,7 @@ private:
     Overflow m_overflow = Overflow::Visible;
     PointerEvents m_pointer_events = PointerEvents::Auto;
     MaskType m_mask_type = MaskType::Luminance;
+    bool m_color_interpolation_filters_linear = true;
 
     std::string m_mask;
     std::string m_clip_path;

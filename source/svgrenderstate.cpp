@@ -33,7 +33,16 @@ void SVGRenderState::beginGroup(const SVGBlendInfo& blendInfo)
     if(requiresCompositing) {
         auto boundingBox = m_currentTransform.mapRect(m_element->paintBoundingBox());
         boundingBox.intersect(m_canvas->extents());
-        m_canvas = Canvas::create(boundingBox);
+        if(blendInfo.filter() && m_mode == SVGRenderMode::Painting) {
+            // The source has to be drawn beyond the visible part, because the filter can bring in what is around it.
+            m_filterOperation = std::make_shared<SVGFilterOperation>(blendInfo.filter(), *this, boundingBox);
+            m_canvas = Canvas::create(m_filterOperation->sourceExtents());
+            if(m_filterOperation->scale() < 1.f) {
+                m_currentTransform.postScale(m_filterOperation->scale(), m_filterOperation->scale());
+            }
+        } else {
+            m_canvas = Canvas::create(boundingBox);
+        }
     } else {
         m_canvas->save();
     }
@@ -51,17 +60,19 @@ void SVGRenderState::endGroup(const SVGBlendInfo& blendInfo)
     }
 
     auto opacity = m_mode == SVGRenderMode::Clipping ? 1.f : blendInfo.opacity();
+    if(m_filterOperation)
+        m_canvas = m_filterOperation->apply(*this);
     if(blendInfo.clipper())
         blendInfo.clipper()->applyClipMask(*this);
     if(m_mode == SVGRenderMode::Painting && blendInfo.masker()) {
         blendInfo.masker()->applyMask(*this);
     }
 
-    if(m_mode == SVGRenderMode::Painting && blendInfo.filter()) {
-        blendInfo.filter()->applyFilter(*this);
+    if(m_filterOperation && m_filterOperation->scale() < 1.f) {
+        m_parent->m_canvas->blendScaledCanvas(*m_canvas, 1.f / m_filterOperation->scale(), opacity);
+    } else {
+        m_parent->m_canvas->blendCanvas(*m_canvas, BlendMode::Src_Over, opacity);
     }
-
-    m_parent->m_canvas->blendCanvas(*m_canvas, BlendMode::Src_Over, opacity);
 }
 
 } // namespace lunasvg

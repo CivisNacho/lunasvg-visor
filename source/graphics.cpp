@@ -456,6 +456,12 @@ FontFaceCache::FontFaceCache()
 {
 #ifndef LUNASVG_DISABLE_LOAD_SYSTEM_FONTS
     plutovg_font_face_cache_load_sys(m_cache);
+#ifdef _WIN32
+    // Fonts installed only for the current user.
+    if(auto directory = std::getenv("LOCALAPPDATA")) {
+        plutovg_font_face_cache_load_dir(m_cache, (std::string(directory) + "\\Microsoft\\Windows\\Fonts").data());
+    }
+#endif
 #endif
 }
 
@@ -599,18 +605,132 @@ void Canvas::clipRect(const Rect& rect, FillRule clipRule, const Transform& tran
     plutovg_canvas_clip_rect(m_canvas, rect.x, rect.y, rect.w, rect.h);
 }
 
-void Canvas::drawImage(const Bitmap& image, const Rect& dstRect, const Rect& srcRect, const Transform& transform)
+// Premultiplied pixels of a part of an image, reduced by whole factors: the average of every block.
+static std::vector<uint32_t> reduceImage(const uint32_t* pixels, int stride, int width, int height, int factorX, int factorY)
 {
-    auto xScale = dstRect.w / srcRect.w;
-    auto yScale = dstRect.h / srcRect.h;
-    plutovg_matrix_t matrix = { xScale, 0, 0, yScale, -srcRect.x * xScale, -srcRect.y * yScale };
+    const auto columns = (width + factorX - 1) / factorX;
+    const auto rows = (height + factorY - 1) / factorY;
+    std::vector<uint32_t> result(static_cast<size_t>(columns) * rows);
+    std::vector<uint64_t> sums(static_cast<size_t>(columns) * 4);
+    for(int row = 0; row < rows; ++row) {
+        std::fill(sums.begin(), sums.end(), 0);
+        const auto top = row * factorY;
+        const auto bottom = std::min(top + factorY, height);
+        for(int y = top; y < bottom; ++y) {
+            const auto line = pixels + static_cast<size_t>(y) * stride;
+            for(int x = 0, column = 0, left = factorX; x < width; ++x) {
+                const auto sum = sums.data() + static_cast<size_t>(column) * 4;
+                for(int c = 0; c < 4; ++c)
+                    sum[c] += (line[x] >> (c * 8)) & 0xFF;
+                if(--left == 0) {
+                    left = factorX;
+                    ++column;
+                }
+            }
+        }
+
+        for(int column = 0; column < columns; ++column) {
+            const auto count = static_cast<uint64_t>(std::min(factorX, width - column * factorX)) * (bottom - top);
+            uint32_t pixel = 0;
+            for(int c = 0; c < 4; ++c)
+                pixel |= static_cast<uint32_t>((sums[static_cast<size_t>(column) * 4 + c] + count / 2) / count) << (c * 8);
+            result[static_cast<size_t>(row) * columns + column] = pixel;
+        }
+    }
+
+    return result;
+}
+
+// The textures of plutovg take the nearest pixel. This samples smoothly the part of the image that is visible.
+void Canvas::drawSurface(const plutovg_surface_t* surface, const Rect& srcRect, const Rect& dstRect, const Transform& transform, float opacity)
+{
+    const auto left = std::max(0, static_cast<int>(std::floor(srcRect.x)));
+    const auto top = std::max(0, static_cast<int>(std::floor(srcRect.y)));
+    const auto width = std::min(plutovg_surface_get_width(surface), static_cast<int>(std::ceil(srcRect.right()))) - left;
+    const auto height = std::min(plutovg_surface_get_height(surface), static_cast<int>(std::ceil(srcRect.bottom()))) - top;
+    if(width <= 0 || height <= 0 || dstRect.isEmpty())
+        return;
+    auto visible = transform.mapRect(dstRect);
+    visible.inflate(1.f);
+    visible.intersect(extents());
+    if(visible.isEmpty())
+        return;
+    auto sampled = Canvas::create(visible);
+
+    auto toDevice = transform;
+    toDevice.translate(dstRect.x, dstRect.y);
+    toDevice.scale(dstRect.w / srcRect.w, dstRect.h / srcRect.h);
+    toDevice.translate(left - srcRect.x, top - srcRect.y);
+    if(!plutovg_matrix_invert(&toDevice.matrix(), nullptr))
+        return;
+    const auto stride = plutovg_surface_get_stride(surface) / 4;
+    auto pixels = reinterpret_cast<const uint32_t*>(plutovg_surface_get_data(surface)) + static_cast<size_t>(top) * stride + left;
+    auto lineStride = stride;
+    auto columns = width;
+    auto rows = height;
+    auto factor = [](float scale, int size) {
+        return scale > 0.f ? static_cast<int>(std::clamp(1.f / scale + 0.01f, 1.f, static_cast<float>(size))) : size;
+    };
+
+    const auto factorX = factor(toDevice.xScale(), width);
+    const auto factorY = factor(toDevice.yScale(), height);
+    std::vector<uint32_t> reduced;
+    if(factorX > 1 || factorY > 1) {
+        reduced = reduceImage(pixels, stride, width, height, factorX, factorY);
+        pixels = reduced.data();
+        columns = lineStride = (width + factorX - 1) / factorX;
+        rows = (height + factorY - 1) / factorY;
+    }
+
+    const auto inverse = toDevice.inverse().matrix();
+    auto target = reinterpret_cast<uint32_t*>(plutovg_surface_get_data(sampled->surface()));
+    for(int y = 0; y < sampled->height(); ++y) {
+        for(int x = 0; x < sampled->width(); ++x) {
+            const auto dx = sampled->x() + x + 0.5f;
+            const auto dy = sampled->y() + y + 0.5f;
+            const auto sx = std::clamp((inverse.a * dx + inverse.c * dy + inverse.e) / factorX - 0.5f, 0.f, columns - 1.f);
+            const auto sy = std::clamp((inverse.b * dx + inverse.d * dy + inverse.f) / factorY - 0.5f, 0.f, rows - 1.f);
+            const auto x0 = static_cast<int>(sx);
+            const auto y0 = static_cast<int>(sy);
+            const auto x1 = std::min(x0 + 1, columns - 1);
+            const auto y1 = std::min(y0 + 1, rows - 1);
+            const auto fx = static_cast<uint32_t>((sx - x0) * 256.f + 0.5f);
+            const auto fy = static_cast<uint32_t>((sy - y0) * 256.f + 0.5f);
+            const auto upper = pixels + static_cast<size_t>(y0) * lineStride;
+            const auto lower = pixels + static_cast<size_t>(y1) * lineStride;
+            uint32_t pixel = 0;
+            for(int shift = 0; shift < 32; shift += 8) {
+                auto channel = [shift](uint32_t p) { return (p >> shift) & 0xFF; };
+                const auto a = channel(upper[x0]) * (256 - fx) + channel(upper[x1]) * fx;
+                const auto b = channel(lower[x0]) * (256 - fx) + channel(lower[x1]) * fx;
+                pixel |= ((a * (256 - fy) + b * fy + 32768) >> 16) << shift;
+            }
+
+            *target++ = pixel;
+        }
+    }
+
+    // The texture is already in device space, so the path is taken there too.
+    plutovg_path_t* path = plutovg_path_create();
+    plutovg_path_add_rect(path, dstRect.x, dstRect.y, dstRect.w, dstRect.h);
+    plutovg_path_transform(path, &transform.matrix());
+    plutovg_matrix_t matrix = { 1, 0, 0, 1, static_cast<float>(sampled->x()), static_cast<float>(sampled->y()) };
     plutovg_canvas_set_matrix(m_canvas, &m_translation);
-    plutovg_canvas_transform(m_canvas, &transform.matrix());
-    plutovg_canvas_translate(m_canvas, dstRect.x, dstRect.y);
     plutovg_canvas_set_fill_rule(m_canvas, PLUTOVG_FILL_RULE_NON_ZERO);
     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_canvas_set_texture(m_canvas, image.surface(), PLUTOVG_TEXTURE_TYPE_PLAIN, 1.f, &matrix);
-    plutovg_canvas_fill_rect(m_canvas, 0, 0, dstRect.w, dstRect.h);
+    plutovg_canvas_set_texture(m_canvas, sampled->surface(), PLUTOVG_TEXTURE_TYPE_PLAIN, opacity, &matrix);
+    plutovg_canvas_fill_path(m_canvas, path);
+    plutovg_path_destroy(path);
+}
+
+void Canvas::drawImage(const Bitmap& image, const Rect& dstRect, const Rect& srcRect, const Transform& transform)
+{
+    drawSurface(image.surface(), srcRect, dstRect, transform, 1.f);
+}
+
+void Canvas::blendScaledCanvas(const Canvas& canvas, float scale, float opacity)
+{
+    drawSurface(canvas.surface(), Rect(0, 0, canvas.width(), canvas.height()), canvas.extents(), Transform::scaled(scale, scale), opacity);
 }
 
 void Canvas::blendCanvas(const Canvas& canvas, BlendMode blendMode, float opacity)
