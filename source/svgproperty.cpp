@@ -107,6 +107,10 @@ PropertyID propertyid(const std::string_view& name)
         {"z", PropertyID::Z}
     };
 
+    // The prefix of the XLink namespace is only a convention: some tools write x:href.
+    if(name.length() > 5 && name.substr(name.length() - 5) == ":href")
+        return PropertyID::Href;
+
     auto it = std::lower_bound(table, std::end(table), name, [](const auto& item, const auto& name) { return item.name < name; });
     if(it == std::end(table) || it->name != name)
         return csspropertyid(name);

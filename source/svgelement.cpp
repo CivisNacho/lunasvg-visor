@@ -13,6 +13,9 @@ namespace lunasvg {
 
 ElementID elementid(const std::string_view& name)
 {
+    if(name.substr(0, 4) == "svg:") // <svg:rect>: documents that declare the SVG namespace with its usual prefix
+        return elementid(name.substr(4));
+
     static const struct {
         std::string_view name;
         ElementID value;
@@ -242,8 +245,32 @@ const std::string& SVGElement::getAttribute(PropertyID id) const
     return emptyString;
 }
 
+// Replaces every var(--name, fallback) with its fallback: custom properties are not stored, and drawings that use them
+// are themed by the page around them. Returns false if there is no fallback, which leaves the property unset.
+static bool resolveVariables(std::string& value)
+{
+    for(size_t begin; (begin = value.rfind("var(")) != std::string::npos;) { // the last one has no other inside
+        auto end = value.find(')', begin);
+        for(auto open = value.find('(', begin + 4); open < end && end != std::string::npos; open = value.find('(', open + 1))
+            end = value.find(')', end + 1); // the fallback has functions of its own, such as rgb()
+        auto comma = value.find(',', begin);
+        if(end == std::string::npos || comma > end)
+            return false;
+        value = value.substr(0, begin) + value.substr(comma + 1, end - comma - 1) + value.substr(end + 1);
+    }
+
+    auto first = value.find_first_not_of(" \t\r\n");
+    value.erase(0, first == std::string::npos ? value.length() : first);
+    return !value.empty();
+}
+
 bool SVGElement::setAttribute(int specificity, PropertyID id, const std::string& value)
 {
+    if(value.find("var(--") != std::string::npos) {
+        auto resolved = value;
+        return resolveVariables(resolved) && setAttribute(specificity, id, resolved);
+    }
+
     for(auto& attribute : m_attributes) {
         if(id == attribute.id()) {
             if(specificity < attribute.specificity())
