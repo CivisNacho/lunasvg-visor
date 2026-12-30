@@ -189,7 +189,17 @@ static void ft_outline_destroy(PVG_FT_Outline* outline)
     free(outline);
 }
 
-#define FT_COORD(x) (PVG_FT_Pos)(roundf(x * 64))
+// Beyond this size, in 1/64 of a pixel, the numbers of the rasterizer overflow and it goes through lines that do not exist.
+#define FT_MAX_COORD (4000000 * 64)
+
+static PVG_FT_Pos ft_clamp_coord(double value)
+{
+    if(value > FT_MAX_COORD) return FT_MAX_COORD;
+    if(value < -FT_MAX_COORD) return -FT_MAX_COORD;
+    return value == value ? (PVG_FT_Pos)value : 0;
+}
+
+#define FT_COORD(x) ft_clamp_coord(roundf((x) * 64))
 static void ft_outline_move_to(PVG_FT_Outline* ft, float x, float y)
 {
     ft->points[ft->n_points].x = FT_COORD(x);
@@ -303,10 +313,30 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
     double scale_y = sqrt(matrix->c * matrix->c + matrix->d * matrix->d);
 
     double scale = hypot(scale_x, scale_y) / PLUTOVG_SQRT2;
+
+    // When the matrix does not scale the same in every direction neither does the width of the stroke. The outline is made
+    // with a uniform scale, the largest one, and what is left of the matrix is applied to it.
+    double dot = matrix->a * matrix->c + matrix->b * matrix->d;
+    double det = matrix->a * matrix->d - matrix->b * matrix->c;
+    double half_sum = (scale_x * scale_x + scale_y * scale_y) * 0.5;
+    double half_diff = (scale_x * scale_x - scale_y * scale_y) * 0.5;
+    double largest = sqrt(half_sum + sqrt(half_diff * half_diff + dot * dot));
+    double smallest = largest > 0 ? fabs(det) / largest : 0;
+    bool is_uniform = largest - smallest <= largest * 1e-3 || smallest < largest * 1e-3;
+    plutovg_matrix_t uniform_matrix = *matrix;
+    if(!is_uniform) {
+        // The origin is chosen so that the coordinates are about as large as those of the canvas.
+        scale = largest;
+        uniform_matrix.a = uniform_matrix.d = (float)scale;
+        uniform_matrix.b = uniform_matrix.c = 0.f;
+        uniform_matrix.e = (float)((matrix->d * (double)matrix->e - matrix->c * (double)matrix->f) / det * scale);
+        uniform_matrix.f = (float)((matrix->a * (double)matrix->f - matrix->b * (double)matrix->e) / det * scale);
+    }
+
     double width = stroke_data->style.width * scale;
 
-    PVG_FT_Fixed ftWidth = (PVG_FT_Fixed)(width * 0.5 * (1 << 6));
-    PVG_FT_Fixed ftMiterLimit = (PVG_FT_Fixed)(stroke_data->style.miter_limit * (1 << 16));
+    PVG_FT_Fixed ftWidth = (PVG_FT_Fixed)ft_clamp_coord(width * 0.5 * (1 << 6));
+    PVG_FT_Fixed ftMiterLimit = (PVG_FT_Fixed)(fmin(stroke_data->style.miter_limit, 1000) * (1 << 16));
 
     PVG_FT_Stroker_LineCap ftCap;
     switch(stroke_data->style.cap) {
@@ -338,7 +368,7 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
     PVG_FT_Stroker_New(&stroker);
     PVG_FT_Stroker_Set(stroker, ftWidth, ftCap, ftJoin, ftMiterLimit);
 
-    PVG_FT_Outline* outline = ft_outline_convert_dash(path, matrix, &stroke_data->dash);
+    PVG_FT_Outline* outline = ft_outline_convert_dash(path, &uniform_matrix, &stroke_data->dash);
     PVG_FT_Stroker_ParseOutline(stroker, outline);
 
     PVG_FT_UInt points;
@@ -347,6 +377,19 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
 
     PVG_FT_Outline* stroke_outline = ft_outline_create(points, contours);
     PVG_FT_Stroker_Export(stroker, stroke_outline);
+    if(!is_uniform) {
+        for(int i = 0; i < stroke_outline->n_points; ++i) {
+            double x = stroke_outline->points[i].x / scale;
+            double y = stroke_outline->points[i].y / scale;
+            stroke_outline->points[i].x = ft_clamp_coord(floor(matrix->a * x + matrix->c * y + 0.5));
+            stroke_outline->points[i].y = ft_clamp_coord(floor(matrix->b * x + matrix->d * y + 0.5));
+        }
+    } else {
+        for(int i = 0; i < stroke_outline->n_points; ++i) {
+            stroke_outline->points[i].x = ft_clamp_coord(stroke_outline->points[i].x);
+            stroke_outline->points[i].y = ft_clamp_coord(stroke_outline->points[i].y);
+        }
+    }
 
     PVG_FT_Stroker_Done(stroker);
     ft_outline_destroy(outline);

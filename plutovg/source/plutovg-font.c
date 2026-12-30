@@ -170,6 +170,8 @@ struct plutovg_font_face {
     int y1;
     int x2;
     int y2;
+    unsigned int length;
+    int ttcindex;
     stbtt_fontinfo info;
     plutovg_mutex_t mutex;
     plutovg_glyph_cache_t cache;
@@ -309,6 +311,8 @@ plutovg_font_face_t* plutovg_font_face_load_from_data(const void* data, unsigned
 
     plutovg_font_face_t* face = malloc(sizeof(plutovg_font_face_t));
     plutovg_init_reference(face);
+    face->length = length;
+    face->ttcindex = ttcindex;
     face->info = info;
     stbtt_GetFontVMetrics(&face->info, &face->ascent, &face->descent, &face->line_gap);
     stbtt_GetFontBoundingBox(&face->info, &face->x1, &face->y1, &face->x2, &face->y2);
@@ -458,6 +462,18 @@ float plutovg_font_face_traverse_glyph_path(plutovg_font_face_t* face, float siz
     return glyph->advance_width * scale;
 }
 
+bool plutovg_font_face_has_glyph(plutovg_font_face_t* face, plutovg_codepoint_t codepoint)
+{
+    return plutovg_font_face_get_glyph(face, codepoint)->index != 0;
+}
+
+const void* plutovg_font_face_get_data(const plutovg_font_face_t* face, unsigned int* length, int* ttcindex)
+{
+    if(length) *length = face->length;
+    if(ttcindex) *ttcindex = face->ttcindex;
+    return face->info.data;
+}
+
 float plutovg_font_face_text_extents(plutovg_font_face_t* face, float size, const void* text, int length, plutovg_text_encoding_t encoding, plutovg_rect_t* extents)
 {
     plutovg_text_iterator_t it;
@@ -580,12 +596,26 @@ void plutovg_font_face_cache_reset(plutovg_font_face_cache_t* cache)
     plutovg_mutex_unlock(&cache->mutex);
 }
 
+// The names of the families do not depend on the case.
+static int plutovg_family_compare(const char* a, const char* b)
+{
+    for(;; ++a, ++b) {
+        int ca = (unsigned char)(*a);
+        int cb = (unsigned char)(*b);
+        if(ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if(cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if(ca != cb || ca == 0) {
+            return ca - cb;
+        }
+    }
+}
+
 static void plutovg_font_face_cache_add_entry(plutovg_font_face_cache_t* cache, plutovg_font_face_entry_t* entry)
 {
     plutovg_mutex_lock(&cache->mutex);
 
     for(int i = 0; i < cache->size; ++i) {
-        if(strcmp(entry->family, cache->entries[i]->family) == 0) {
+        if(plutovg_family_compare(entry->family, cache->entries[i]->family) == 0) {
             entry->next = cache->entries[i];
             cache->entries[i] = entry;
             goto unlock;
@@ -644,7 +674,7 @@ static int plutovg_font_face_entry_compare(const void* a, const void* b)
 {
     const plutovg_font_face_entry_t* a_entry = *(const plutovg_font_face_entry_t**)a;
     const plutovg_font_face_entry_t* b_entry = *(const plutovg_font_face_entry_t**)b;
-    return strcmp(a_entry->family, b_entry->family);
+    return plutovg_family_compare(a_entry->family, b_entry->family);
 }
 
 plutovg_font_face_t* plutovg_font_face_cache_get(plutovg_font_face_cache_t* cache, const char* family, bool bold, bool italic)

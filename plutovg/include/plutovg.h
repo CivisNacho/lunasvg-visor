@@ -894,6 +894,16 @@ PLUTOVG_API float plutovg_font_face_traverse_glyph_path(plutovg_font_face_t* fac
 PLUTOVG_API float plutovg_font_face_text_extents(plutovg_font_face_t* face, float size, const void* text, int length, plutovg_text_encoding_t encoding, plutovg_rect_t* extents);
 
 /**
+ * @brief Returns whether the font face has a glyph for a codepoint.
+ */
+PLUTOVG_API bool plutovg_font_face_has_glyph(plutovg_font_face_t* face, plutovg_codepoint_t codepoint);
+
+/**
+ * @brief Returns the data the font face was loaded from, for as long as the font face exists.
+ */
+PLUTOVG_API const void* plutovg_font_face_get_data(const plutovg_font_face_t* face, unsigned int* length, int* ttcindex);
+
+/**
  * @brief Represents a cache of loaded font faces.
  */
 typedef struct plutovg_font_face_cache plutovg_font_face_cache_t;

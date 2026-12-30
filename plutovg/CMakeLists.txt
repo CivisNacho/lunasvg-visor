@@ -76,6 +76,16 @@ if(STDTHREADS_LIBRARY)
 endif()
 
 target_compile_definitions(plutovg PRIVATE PLUTOVG_BUILD)
+
+# Only the image formats that browsers show inside an SVG.
+target_compile_definitions(plutovg PRIVATE STBI_ONLY_PNG STBI_ONLY_JPEG STBI_ONLY_GIF STBI_ONLY_BMP)
+if(MSVC)
+    # Small code everywhere but in the loops that go over the pixels.
+    target_compile_options(plutovg PRIVATE /Gy /Gw)
+    set(plutovg_small_sources ${plutovg_sources})
+    list(REMOVE_ITEM plutovg_small_sources source/plutovg-blend.c source/plutovg-rasterize.c source/plutovg-ft-raster.c source/plutovg-surface.c)
+    set_source_files_properties(${plutovg_small_sources} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>")
+endif()
 if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(plutovg PUBLIC PLUTOVG_BUILD_STATIC)
 endif()
