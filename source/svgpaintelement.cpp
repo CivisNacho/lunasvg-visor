@@ -13,6 +13,16 @@ SVGPaintElement::SVGPaintElement(Document* document, ElementID id)
 {
 }
 
+Transform SVGPaintElement::aroundOrigin(const Transform& transform) const
+{
+    const auto& origin = getAttribute(PropertyID::Transform_Origin);
+    if(origin.empty())
+        return transform;
+    const auto size = currentViewportSize();
+    const auto point = pointInBox(Rect(0.f, 0.f, size.w, size.h), origin);
+    return Transform::translated(point.x, point.y) * transform * Transform::translated(-point.x, -point.y);
+}
+
 SVGStopElement::SVGStopElement(Document* document)
     : SVGElement(document, ElementID::Stop)
     , m_offset(PropertyID::Offset, 0.f)
@@ -49,9 +59,15 @@ SVGGradientElement::SVGGradientElement(Document* document, ElementID id)
     addProperty(m_spreadMethod);
 }
 
+void SVGGradientElement::layoutElement(const SVGLayoutState& state)
+{
+    m_isLinear = state.color_interpolation_linear();
+    SVGPaintElement::layoutElement(state);
+}
+
 void SVGGradientElement::collectGradientAttributes(SVGGradientAttributes& attributes) const
 {
-    if(!attributes.hasGradientTransform() && hasAttribute(PropertyID::GradientTransform))
+    if(!attributes.hasGradientTransform() && m_gradientTransform.isSpecified())
         attributes.setGradientTransform(this);
     if(!attributes.hasSpreadMethod() && hasAttribute(PropertyID::SpreadMethod))
         attributes.setSpreadMethod(this);
@@ -114,7 +130,7 @@ SVGLinearGradientAttributes SVGLinearGradientElement::collectGradientAttributes(
     return attributes;
 }
 
-static GradientStops buildGradientStops(const SVGGradientElement* element, float opacity)
+static GradientStops buildGradientStops(const SVGGradientElement* element, float opacity, bool linear)
 {
     GradientStops gradientStops;
 
@@ -133,6 +149,25 @@ static GradientStops buildGradientStops(const SVGGradientElement* element, float
             // plutovg skips a stop that is exactly in the place of the previous one.
             if(!gradientStops.empty() && gradientStops.back().offset == stop.offset)
                 stop.offset = std::nextafter(stop.offset, 2.f);
+            // plutovg mixes the colors as they are, so the curve between two of them is drawn in steps.
+            if(linear && !gradientStops.empty()) {
+                const auto from = gradientStops.back();
+                auto mix = [](float a, float b, float t) {
+                    auto decode = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+                    const auto c = decode(a) + (decode(b) - decode(a)) * t;
+                    return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
+                };
+
+                constexpr int kSteps = 16;
+                for(int i = 1; i < kSteps; ++i) {
+                    const auto t = static_cast<float>(i) / kSteps;
+                    const auto offset = from.offset + (stop.offset - from.offset) * t;
+                    if(offset > gradientStops.back().offset && offset < stop.offset) {
+                        gradientStops.push_back({offset, {mix(from.color.r, stop.color.r, t), mix(from.color.g, stop.color.g, t), mix(from.color.b, stop.color.b, t), from.color.a + (stop.color.a - from.color.a) * t}});
+                    }
+                }
+            }
+
             gradientStops.push_back(stop);
         }
     }
@@ -144,7 +179,7 @@ bool SVGLinearGradientElement::applyPaint(SVGRenderState& state, float opacity) 
 {
     auto attributes = collectGradientAttributes();
     auto gradientContentElement = attributes.gradientContentElement();
-    auto gradientStops = buildGradientStops(gradientContentElement, opacity);
+    auto gradientStops = buildGradientStops(gradientContentElement, opacity, isLinear());
     if(gradientStops.empty()) {
         state->setColor(Color::Transparent);
         return true;
@@ -172,7 +207,7 @@ bool SVGLinearGradientElement::applyPaint(SVGRenderState& state, float opacity) 
         gradientTransform.postMultiply(Transform(bbox.w, 0, 0, bbox.h, bbox.x, bbox.y));
     }
 
-    state->setLinearGradient(x1, y1, x2, y2, spreadMethod, gradientStops, gradientTransform);
+    state->setLinearGradient(x1, y1, x2, y2, spreadMethod, gradientStops, state.paintTransform() * gradientTransform);
     return true;
 }
 
@@ -197,7 +232,7 @@ bool SVGRadialGradientElement::applyPaint(SVGRenderState& state, float opacity) 
 {
     auto attributes = collectGradientAttributes();
     auto gradientContentElement = attributes.gradientContentElement();
-    auto gradientStops = buildGradientStops(gradientContentElement, opacity);
+    auto gradientStops = buildGradientStops(gradientContentElement, opacity, isLinear());
     if(gradientStops.empty()) {
         state->setColor(Color::Transparent);
         return true;
@@ -227,7 +262,19 @@ bool SVGRadialGradientElement::applyPaint(SVGRenderState& state, float opacity) 
         gradientTransform.postMultiply(Transform(bbox.w, 0, 0, bbox.h, bbox.x, bbox.y));
     }
 
-    state->setRadialGradient(cx, cy, r, fx, fy, std::min(lengthContext.valueForLength(attributes.fr()), r * 0.999f), spreadMethod, gradientStops, gradientTransform);
+    auto fr = lengthContext.valueForLength(attributes.fr());
+    if(fr > r) {
+        // The colors go from the outer circle to the inner one, which is the other way round.
+        std::swap(cx, fx);
+        std::swap(cy, fy);
+        std::swap(r, fr);
+        std::reverse(gradientStops.begin(), gradientStops.end());
+        for(auto& stop : gradientStops) {
+            stop.offset = 1.f - stop.offset;
+        }
+    }
+
+    state->setRadialGradient(cx, cy, r, fx, fy, std::min(fr, r * 0.999f), spreadMethod, gradientStops, state.paintTransform() * gradientTransform);
     return true;
 }
 
@@ -346,7 +393,7 @@ bool SVGPatternElement::applyPaint(SVGRenderState& state, float opacity) const
                 tileImage->restore();
             }
 
-            state->setTexture(*tileImage, TextureType::Plain, opacity, state.currentTransform().inverse() * Transform::translated(tileImage->x(), tileImage->y()));
+            state->setTexture(*tileImage, TextureType::Plain, opacity, state.paintTransform() * state.currentTransform().inverse() * Transform::translated(tileImage->x(), tileImage->y()));
             return true;
         }
     }
@@ -380,7 +427,7 @@ bool SVGPatternElement::applyPaint(SVGRenderState& state, float opacity) const
     auto patternTransform = attributes.patternTransform();
     patternTransform.translate(patternRect.x, patternRect.y);
     patternTransform.scale(1.f / xScale, 1.f / yScale);
-    state->setTexture(*patternImage, TextureType::Tiled, opacity, patternTransform);
+    state->setTexture(*patternImage, TextureType::Tiled, opacity, state.paintTransform() * patternTransform);
     return true;
 }
 
@@ -398,7 +445,7 @@ SVGPatternAttributes SVGPatternElement::collectPatternAttributes() const
             attributes.setWidth(current);
         if(!attributes.hasHeight() && current->hasAttribute(PropertyID::Height))
             attributes.setHeight(current);
-        if(!attributes.hasPatternTransform() && current->hasAttribute(PropertyID::PatternTransform))
+        if(!attributes.hasPatternTransform() && current->patternTransform().isSpecified())
             attributes.setPatternTransform(current);
         if(!attributes.hasPatternUnits() && current->hasAttribute(PropertyID::PatternUnits))
             attributes.setPatternUnits(current);

@@ -22,7 +22,14 @@ endif()
 
 set(lunasvg_sources
     source/lunasvg.cpp
+    source/cssfonts.cpp
+    source/cssgradient.cpp
+    source/cssparser.cpp
+    source/cssvalue.cpp
     source/graphics.cpp
+    source/htmlelement.cpp
+    source/htmllayout.cpp
+    source/svganimation.cpp
     source/svgelement.cpp
     source/svgfilterelement.cpp
     source/svggeometryelement.cpp
@@ -32,11 +39,18 @@ set(lunasvg_sources
     source/svgproperty.cpp
     source/svgrenderstate.cpp
     source/svgtextelement.cpp
+    source/textshaping.cpp
 )
 
 set(lunasvg_headers
     include/lunasvg.h
+    source/cssfonts.h
+    source/cssparser.h
+    source/cssvalue.h
     source/graphics.h
+    source/htmlelement.h
+    source/htmllayout.h
+    source/svganimation.h
     source/svgelement.h
     source/svgfilterelement.h
     source/svggeometryelement.h
@@ -46,12 +60,25 @@ set(lunasvg_headers
     source/svgproperty.h
     source/svgrenderstate.h
     source/svgtextelement.h
+    source/textshaping.h
 )
 
 add_library(lunasvg ${lunasvg_sources} ${lunasvg_headers})
 add_library(lunasvg::lunasvg ALIAS lunasvg)
 
-target_link_libraries(lunasvg PRIVATE plutovg::plutovg)
+if(MSVC)
+    # Small code everywhere but in the loops that go over the pixels.
+    target_compile_options(lunasvg PRIVATE /GR- /Gy /Gw)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_CONFIGURATION_TYPES)
+        set(lunasvg_small_sources ${lunasvg_sources})
+        list(REMOVE_ITEM lunasvg_small_sources source/graphics.cpp source/svgfilterelement.cpp)
+        set_source_files_properties(${lunasvg_small_sources} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>")
+    endif()
+endif()
+
+find_package(harfbuzz CONFIG REQUIRED)
+find_package(SheenBidi CONFIG REQUIRED)
+target_link_libraries(lunasvg PRIVATE plutovg::plutovg harfbuzz::harfbuzz SheenBidi::SheenBidi)
 set_target_properties(lunasvg PROPERTIES
     SOVERSION ${LUNASVG_VERSION_MAJOR}
     CXX_VISIBILITY_PRESET hidden

@@ -1,4 +1,6 @@
 #include "lunasvg.h"
+#include "svganimation.h"
+#include "cssfonts.h"
 #include "svgelement.h"
 #include "svgrenderstate.h"
 
@@ -438,9 +440,11 @@ std::unique_ptr<Document> Document::loadFromData(const char* data)
     return loadFromData(data, std::strlen(data));
 }
 
-std::unique_ptr<Document> Document::loadFromData(const char* data, size_t length)
+std::unique_ptr<Document> Document::loadFromData(const char* data, size_t length, bool isDark)
 {
     std::unique_ptr<Document> document(new Document);
+    document->m_isDark = isDark;
+    document->m_fonts = std::make_unique<DocumentFonts>();
     if(!document->parse(data, length))
         return nullptr;
     return document;
@@ -464,6 +468,31 @@ Box Document::boundingBox() const
 void Document::updateLayout()
 {
     m_rootElement->layoutIfNeeded();
+}
+
+bool Document::setTime(double seconds)
+{
+    return m_animations && m_animations->setTime(seconds);
+}
+
+bool Document::isClickable() const
+{
+    return m_animations && m_animations->isClickable();
+}
+
+void Document::click(float x, float y)
+{
+    if(m_animations) {
+        rootElement(true);
+        m_animations->click(Point(x, y));
+    }
+}
+
+void Document::forgetClicks()
+{
+    if(m_animations) {
+        m_animations->forgetClicks();
+    }
 }
 
 void Document::forceLayout()

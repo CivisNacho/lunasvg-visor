@@ -354,6 +354,7 @@ public:
     void addEllipse(const Point& center, const Size& radii);
     void addRoundRect(const Rect& rect, const Size& radii);
     void addRect(const Rect& rect);
+    void addPath(const Path& path, const Transform& transform);
 
     void reset();
 
@@ -380,6 +381,32 @@ inline plutovg_path_t* Path::release()
 {
     return std::exchange(m_data, nullptr);
 }
+
+// The points at each distance of the start of a path.
+class PathMeasure {
+public:
+    explicit PathMeasure(const Path& path, const Transform& transform = Transform::Identity);
+
+    bool isEmpty() const { return m_segments.empty(); }
+    float length() const { return m_length; }
+
+    // Returns false beyond the ends.
+    bool pointAt(float distance, Point& point, float& angle) const;
+
+private:
+    struct Segment {
+        Point from;
+        Point to;
+        float start;
+        float length;
+    };
+
+    static void traverse(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int npoints);
+    std::vector<Segment> m_segments;
+    Point m_first;
+    Point m_current;
+    float m_length = 0.f;
+};
 
 class PathIterator {
 public:
@@ -421,7 +448,7 @@ private:
 class FontFaceCache {
 public:
     bool addFontFace(const std::string& family, bool bold, bool italic, const FontFace& face);
-    FontFace getFontFace(const std::string& family, bool bold, bool italic) const;
+    FontFace getFontFace(const std::string& family, float weight, bool italic) const;
 
 private:
     FontFaceCache();
@@ -431,21 +458,23 @@ private:
 
 FontFaceCache* fontFaceCache();
 
+struct FontSource;
+
 class Font {
 public:
     Font() = default;
-    Font(const FontFace& face, float size);
+    Font(const FontFace& face, float size, std::shared_ptr<const FontSource> source = nullptr);
 
     float ascent() const { return m_ascent; }
     float descent() const { return m_descent; }
     float height() const { return m_ascent - m_descent; }
     float lineGap() const { return m_lineGap; }
     float xHeight() const;
-
-    float measureText(const std::u32string_view& text) const;
+    float digitWidth() const;
+    float normalLineHeight() const; // in whole units, as in the browsers
 
     // This font or, if it does not have the character, another one of the system that does.
-    Font fontForCharacter(char32_t character, bool bold, bool italic) const;
+    Font fontForCharacter(char32_t character, float weight, bool italic) const;
 
     const FontFace& face() const { return m_face; }
     float size() const { return m_size; }
@@ -458,6 +487,7 @@ private:
     float m_ascent = 0.f;
     float m_descent = 0.f;
     float m_lineGap = 0.f;
+    std::shared_ptr<const FontSource> m_source;
 };
 
 enum class TextureType {
@@ -525,20 +555,17 @@ public:
     void fillPath(const Path& path, FillRule fillRule, const Transform& transform);
     void strokePath(const Path& path, const StrokeData& strokeData, const Transform& transform);
 
-    void fillText(const std::u32string_view& text, const Font& font, const Point& origin, const Transform& transform);
-    void strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform);
-
     void clipPath(const Path& path, FillRule clipRule, const Transform& transform);
     void clipRect(const Rect& rect, FillRule clipRule, const Transform& transform);
 
     void drawImage(const Bitmap& image, const Rect& dstRect, const Rect& srcRect, const Transform& transform);
     void blendCanvas(const Canvas& canvas, BlendMode blendMode, float opacity);
-    void blendScaledCanvas(const Canvas& canvas, float scale, float opacity);
+    void blendCanvas(const Canvas& canvas, const Transform& transform, float opacity);
 
     void save();
     void restore();
 
-    void convertToLuminanceMask();
+    void convertToLuminanceMask(bool linear);
 
     int x() const { return m_x; }
     int y() const { return m_y; }

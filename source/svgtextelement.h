@@ -2,6 +2,8 @@
 #define LUNASVG_SVGTEXTELEMENT_H
 
 #include "svgelement.h"
+#include "htmlelement.h"
+#include "textshaping.h"
 
 #include <optional>
 
@@ -16,6 +18,7 @@ struct SVGCharacterPosition {
     std::optional<float> dx;
     std::optional<float> dy;
     std::optional<float> rotate;
+    bool isOnPath = false; // if the x and y are of an element inside a <textPath>
 };
 
 using SVGCharacterPositions = std::map<size_t, SVGCharacterPosition>;
@@ -34,17 +37,29 @@ using SVGTextPositionList = std::vector<SVGTextPosition>;
 
 struct SVGTextFragment {
     explicit SVGTextFragment(const SVGTextPositioningElement* element) : element(element) {}
+
+    // Where it starts along the line, which goes down in the vertical text.
+    float start() const;
+    void setStart(float value);
+
+    Transform transform() const;
+    
     const SVGTextPositioningElement* element;
-    Font font; // the one of the element, or another one if it lacks these characters
-    Transform lengthAdjustTransform;
-    size_t offset = 0;
-    size_t length = 0;
+    GlyphRun glyphs; // with the font of the element, or with another one if it lacks these characters
+    size_t length = 0; // in letters, each one with its accents
+    uint8_t level = 0;
+    bool isPositioned = false;
     bool startsNewTextChunk = false;
+    bool isUpright = false; // in a vertical text
     float x = 0;
     float y = 0;
     float width = 0;
     float height = 0;
+    float advance = 0; // along the line, without the spacing after it
+    float startOffset = 0; // from its start to the origin of its glyphs
+    float decorationOffset = 0;
     float angle = 0;
+    float lengthScale = 1; // of textLength
 };
 
 using SVGTextFragmentList = std::vector<SVGTextFragment>;
@@ -63,9 +78,20 @@ private:
     SVGTextFragmentList& m_fragments;
     SVGCharacterPositions m_characterPositions;
     SVGTextPositionList m_textPositions;
+    std::vector<float> m_advances;
     size_t m_characterOffset = 0;
     float m_x = 0;
     float m_y = 0;
+};
+
+// The lines of an element, which are painted as it is even below the text of others.
+struct SVGTextDecoration {
+    int lines;
+    TextDecorationStyle style;
+    float thickness;
+    SVGPaintServer fill;
+    SVGPaintServer stroke;
+    StrokeData strokeData;
 };
 
 class SVGTextPositioningElement : public SVGGraphicsElement {
@@ -73,6 +99,10 @@ public:
     SVGTextPositioningElement(Document* document, ElementID id);
 
     bool isTextPositioningElement() const final { return true; }
+
+    // The ones of the whole text.
+    Rect fillBoundingBox() const override;
+    Rect strokeBoundingBox() const override;
 
     const LengthList& x() const { return m_x.values(); }
     const LengthList& y() const { return m_y.values(); }
@@ -84,7 +114,8 @@ public:
     LengthAdjust lengthAdjust() const { return m_lengthAdjust.value(); }
 
     const Font& font() const { return m_font; }
-    Font fontForCharacter(char32_t character) const { return m_font.fontForCharacter(character, m_bold, m_italic); }
+    float fontWeight() const { return m_font_weight; }
+    bool isItalic() const { return m_italic; }
     const SVGPaintServer& fill() const { return m_fill; }
     const SVGPaintServer& stroke() const { return m_stroke; }
 
@@ -93,7 +124,11 @@ public:
 
     const StrokeData& strokeData() const { return m_strokeData; }
     PaintOrder paint_order() const { return m_paint_order; }
-    int text_decoration() const { return m_text_decoration; }
+    const std::vector<SVGTextDecoration>& decorations() const { return m_decorations; }
+    const std::vector<HtmlShadow>& shadows() const { return m_shadows; }
+    TextTransform textTransform() const { return m_text_transform; }
+    const std::vector<FontFeature>& fontFeatures() const { return m_fontFeatures; }
+    int fontVariant() const { return m_fontVariant; }
     float letter_spacing() const { return m_letter_spacing; }
     float word_spacing() const { return m_word_spacing; }
     float baseline_offset() const { return m_baseline_offset; }
@@ -122,8 +157,11 @@ private:
 
     StrokeData m_strokeData;
     PaintOrder m_paint_order = kDefaultPaintOrder;
-    int m_text_decoration = 0;
-    bool m_bold = false;
+    std::vector<SVGTextDecoration> m_decorations;
+    std::vector<HtmlShadow> m_shadows;
+    std::vector<FontFeature> m_fontFeatures;
+    int m_fontVariant = 0;
+    float m_font_weight = 400.f;
     bool m_italic = false;
     float m_letter_spacing = 0.f;
     float m_word_spacing = 0.f;
@@ -135,6 +173,7 @@ private:
     WritingMode m_writing_mode = WritingMode::Horizontal;
     TextOrientation m_text_orientation = TextOrientation::Mixed;
     Direction m_direction = Direction::Ltr;
+    TextTransform m_text_transform = TextTransform::None;
 };
 
 class SVGTSpanElement final : public SVGTextPositioningElement {
@@ -164,6 +203,8 @@ public:
 
 private:
     Rect boundingBox(bool includeStroke) const;
+    void renderFragments(SVGRenderState& state, size_t begin, size_t end, const SVGElement* container) const;
+    void renderFragment(SVGRenderState& state, size_t index) const;
     SVGTextFragmentList m_fragments;
     std::u32string m_text;
 };

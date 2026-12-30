@@ -49,8 +49,13 @@ public:
     const Path& path() const { return m_path; }
     const SVGPaintServer& fill() const { return m_fill; }
     const SVGPaintServer& stroke() const { return m_stroke; }
+    const StrokeData& strokeData() const { return m_strokeData; }
+
+    void strokeShape(Canvas& canvas, const Transform& transform, const StrokeData& strokeData) const;
 
 private:
+    // From the shape to the units of the whole drawing, which are the ones of a stroke that does not scale.
+    Transform strokeTransform() const;
     Path m_path;
     Rect m_fillBoundingBox;
     StrokeData m_strokeData;
@@ -61,6 +66,7 @@ private:
     PaintOrder m_paint_order = kDefaultPaintOrder;
 
     FillRule m_fill_rule = FillRule::NonZero;
+    bool m_hasFixedStroke = false;
     FillRule m_clip_rule = FillRule::NonZero;
 };
 

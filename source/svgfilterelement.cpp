@@ -217,7 +217,8 @@ struct FilterContext {
     Transform transform;
     float xScale = 1.f;
     float yScale = 1.f;
-    // Units of the lengths of the primitives, in user space.
+    // Origin of the positions of the lights and units of the lengths of the primitives, in user space.
+    Point origin;
     float xUnit = 1.f;
     float yUnit = 1.f;
     Rect userSubregion;
@@ -594,6 +595,17 @@ FilterImagePtr blurImage(const FilterContext& context, const FilterImagePtr& inp
     return image;
 }
 
+FilterImagePtr canvasBlur(const Canvas& source, const Rect& visible, float deviationX, float deviationY)
+{
+    auto image = std::make_shared<FilterImage>();
+    image->area = IntRect{source.x(), source.y(), source.x() + source.width(), source.y() + source.height()};
+    image->pixels = reinterpret_cast<const uint32_t*>(plutovg_surface_get_data(source.surface()));
+    image->stride = plutovg_surface_get_stride(source.surface()) / 4;
+    FilterContext context;
+    context.canvas = context.subregion = context.wholeSubregion = enclosingRect(visible);
+    return blurImage(context, image, deviationX, deviationY, false);
+}
+
 FilterImagePtr offsetImage(const FilterContext& context, const FilterImagePtr& input, float dx, float dy)
 {
     dx = std::clamp(dx, -kMaxReach, kMaxReach);
@@ -693,8 +705,8 @@ SVGFilterPrimitiveElement::SVGFilterPrimitiveElement(Document* document, Element
     : SVGElement(document, id)
     , m_x(PropertyID::X, LengthDirection::Horizontal, LengthNegativeMode::Allow, 0.f, LengthUnits::Percent)
     , m_y(PropertyID::Y, LengthDirection::Vertical, LengthNegativeMode::Allow, 0.f, LengthUnits::Percent)
-    , m_width(PropertyID::Width, LengthDirection::Horizontal, LengthNegativeMode::Forbid, 100.f, LengthUnits::Percent)
-    , m_height(PropertyID::Height, LengthDirection::Vertical, LengthNegativeMode::Forbid, 100.f, LengthUnits::Percent)
+    , m_width(PropertyID::Width, LengthDirection::Horizontal, LengthNegativeMode::Allow, 100.f, LengthUnits::Percent)
+    , m_height(PropertyID::Height, LengthDirection::Vertical, LengthNegativeMode::Allow, 100.f, LengthUnits::Percent)
 {
     addProperty(m_x);
     addProperty(m_y);
@@ -730,6 +742,9 @@ std::vector<float> SVGFilterPrimitiveElement::numbers(PropertyID id) const
         skipOptionalSpacesOrComma(input);
     }
 
+    // With something else, such as a percentage, the attribute is wrong.
+    if(!input.empty())
+        values.clear();
     return values;
 }
 
@@ -778,12 +793,14 @@ Rect SVGFilterPrimitiveElement::subregion(const Rect& filterRegion, const Rect& 
         region.w = lengthContext.valueForLength(m_width) * (useBox ? bbox.w : 1.f);
     if(hasAttribute(PropertyID::Height))
         region.h = lengthContext.valueForLength(m_height) * (useBox ? bbox.h : 1.f);
+    region.w = std::max(0.f, region.w); // a negative one leaves nothing
+    region.h = std::max(0.f, region.h);
     return region;
 }
 
 static std::pair<float, float> pairOf(const std::vector<float>& values, float defaultValue)
 {
-    if(values.empty())
+    if(values.empty() || values.size() > 2)
         return {defaultValue, defaultValue};
     return {values.front(), values.size() > 1 ? values[1] : values.front()};
 }
@@ -839,6 +856,21 @@ float SVGFilterPrimitiveElement::reach(const FilterContext& context) const
         return -1.f;
     default:
         return 0.f;
+    }
+}
+
+bool SVGFilterPrimitiveElement::worksInAnySpace() const
+{
+    switch(id()) {
+    case ElementID::FeOffset:
+    case ElementID::FeMerge:
+    case ElementID::FeBlend:
+    case ElementID::FeComposite:
+    case ElementID::FeColorMatrix:
+    case ElementID::FeComponentTransfer:
+        return !hasAttribute(PropertyID::X) && !hasAttribute(PropertyID::Y) && !hasAttribute(PropertyID::Width) && !hasAttribute(PropertyID::Height);
+    default:
+        return false;
     }
 }
 
@@ -1092,10 +1124,25 @@ FilterImagePtr SVGFilterPrimitiveElement::applyBlend(const FilterContext& contex
     });
 }
 
+std::shared_ptr<Canvas> blurCanvas(const Canvas& source, const Rect& visible, float deviationX, float deviationY)
+{
+    const auto image = canvasBlur(source, visible, deviationX, deviationY);
+    if(image->area.isEmpty())
+        return nullptr;
+    auto canvas = Canvas::create(toRect(image->area));
+    if(canvas->width() != image->area.width() || canvas->height() != image->area.height())
+        return nullptr;
+    const auto stride = plutovg_surface_get_stride(canvas->surface());
+    for(int y = 0; y < canvas->height(); ++y)
+        image->load(image->area.y0 + y, image->area.x0, image->area.x1, reinterpret_cast<uint32_t*>(plutovg_surface_get_data(canvas->surface()) + static_cast<size_t>(y) * stride));
+    return canvas;
+}
+
 void mixWithBackdrop(Canvas& source, const Canvas& backdrop, const std::string& name)
 {
     const auto mode = parseBlend(name);
-    if(mode == FilterBlend::Normal)
+    const auto isSum = name == "plus-lighter";
+    if(mode == FilterBlend::Normal && !isSum)
         return;
     const auto& tables = colorTables();
     const auto x0 = std::max(source.x(), backdrop.x());
@@ -1115,6 +1162,14 @@ void mixWithBackdrop(Canvas& source, const Canvas& backdrop, const std::string& 
                 continue;
             const auto s = loadPixel(pixels[i], false, tables);
             const auto b = loadPixel(behind[i], false, tables);
+            if(isSum) {
+                // What, once it is drawn over the backdrop, gives the sum of both.
+                const auto a = b.a < 1.f ? (std::min(s.a + b.a, 1.f) - b.a) / (1.f - b.a) : 1.f;
+                auto sum = [a](float x, float y) { return std::min(x + y, 1.f) - y * (1.f - a); };
+                pixels[i] = storePixel(Pixel{sum(s.r, b.r), sum(s.g, b.g), sum(s.b, b.b), a}, false, tables);
+                continue;
+            }
+
             const auto mixed = blendColor(mode, unpremultiplied(b), unpremultiplied(s));
             const auto both = s.a * b.a;
             const Pixel result = {
@@ -1583,8 +1638,8 @@ FilterImagePtr SVGFilterPrimitiveElement::applyTurbulence(const FilterContext& c
     const auto stitches = getAttribute(PropertyID::StitchTiles) == "stitch";
     // From the ninth octave on they no longer change an 8-bit color.
     const auto octaves = static_cast<int>(std::clamp(number(PropertyID::NumOctaves, 1.f), 0.f, 9.f));
-    double fx = frequencyX / context.xUnit;
-    double fy = frequencyY / context.yUnit;
+    double fx = frequencyX;
+    double fy = frequencyY;
 
     const auto& tile = context.userSubregion;
     Turbulence::Stitch firstStitch{};
@@ -1805,8 +1860,9 @@ FilterImagePtr SVGFilterPrimitiveElement::applyLighting(const FilterContext& con
     const auto constant = std::max(0.f, number(specular ? PropertyID::SpecularConstant : PropertyID::DiffuseConstant, 1.f));
     const auto exponent = std::clamp(number(PropertyID::SpecularExponent, 1.f), 1.f, 128.f);
     auto devicePoint = [&](PropertyID x, PropertyID y, PropertyID z) {
-        const auto point = context.transform.mapPoint(lightNumber(x, 0.f) * context.xUnit, lightNumber(y, 0.f) * context.yUnit);
-        return Vector{point.x, point.y, lightNumber(z, 0.f) * depthScale};
+        const auto point = context.transform.mapPoint(context.origin.x + lightNumber(x, 0.f) * context.xUnit, context.origin.y + lightNumber(y, 0.f) * context.yUnit);
+        const auto depthUnit = std::sqrt((context.xUnit * context.xUnit + context.yUnit * context.yUnit) / 2.f);
+        return Vector{point.x, point.y, lightNumber(z, 0.f) * depthUnit * depthScale};
     };
 
     const auto distant = light->id() == ElementID::FeDistantLight;
@@ -1965,8 +2021,8 @@ SVGFilterElement::SVGFilterElement(Document* document)
     : SVGElement(document, ElementID::Filter)
     , m_x(PropertyID::X, LengthDirection::Horizontal, LengthNegativeMode::Allow, -10.f, LengthUnits::Percent)
     , m_y(PropertyID::Y, LengthDirection::Vertical, LengthNegativeMode::Allow, -10.f, LengthUnits::Percent)
-    , m_width(PropertyID::Width, LengthDirection::Horizontal, LengthNegativeMode::Forbid, 120.f, LengthUnits::Percent)
-    , m_height(PropertyID::Height, LengthDirection::Vertical, LengthNegativeMode::Forbid, 120.f, LengthUnits::Percent)
+    , m_width(PropertyID::Width, LengthDirection::Horizontal, LengthNegativeMode::Allow, 120.f, LengthUnits::Percent)
+    , m_height(PropertyID::Height, LengthDirection::Vertical, LengthNegativeMode::Allow, 120.f, LengthUnits::Percent)
     , m_filterUnits(PropertyID::FilterUnits, Units::ObjectBoundingBox)
     , m_primitiveUnits(PropertyID::PrimitiveUnits, Units::UserSpaceOnUse)
 {
@@ -2119,10 +2175,10 @@ std::shared_ptr<SVGElement> SVGFilterElement::createFromFunctions(SVGElement* el
     return filter;
 }
 
-Rect SVGFilterElement::filterRegion(const SVGElement* element) const
+Rect SVGFilterElement::filterRegion(const SVGElement* element, const Rect& previous) const
 {
     if(m_outset >= 0.f) {
-        auto region = element->strokeBoundingBox();
+        auto region = previous;
         region.inflate(m_outset);
         return region;
     }
@@ -2151,63 +2207,89 @@ Rect SVGFilterElement::filterRegion(const SVGElement* element) const
 constexpr int kSourceGraphic = -1;
 constexpr int kSourceAlpha = -2;
 
-SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVGRenderState& state, const Rect& visibleExtents)
+// The alpha of the result of a step, for the ones of the filter after it, is a number below those.
+constexpr int alphaOf(int index) { return kSourceAlpha - 1 - index; }
+constexpr int stepOf(int input) { return input < kSourceAlpha ? alphaOf(input) : input; }
+
+SVGFilterOperation::SVGFilterOperation(const std::vector<const SVGFilterElement*>& filters, const SVGRenderState& state, const Rect& visibleExtents)
     : m_element(state.element())
-    , m_primitiveUnits(filter->primitiveUnits())
-    , m_region(filter->filterRegion(state.element()))
     , m_bbox(state.element()->fillBoundingBox())
     , m_visibleExtents(visibleExtents)
+    , m_transform(state.currentTransform())
 {
-    std::map<std::string, int> results;
-    for(const auto& child : filter->children()) {
-        auto element = toSVGElement(child);
-        if(element == nullptr || !element->isFilterPrimitiveElement())
-            continue;
-        Node node{static_cast<const SVGFilterPrimitiveElement*>(element), {}, m_region, Rect::Invalid};
-        const auto previous = m_nodes.empty() ? kSourceGraphic : static_cast<int>(m_nodes.size()) - 1;
-        for(const auto& name : node.element->inputNames()) {
-            auto input = previous;
-            if(name == "SourceGraphic") {
-                input = kSourceGraphic;
-            } else if(name == "SourceAlpha") {
-                input = kSourceAlpha;
-            } else if(auto it = results.find(name); it != results.end()) {
-                input = it->second;
+    auto filterRegion = m_element->strokeBoundingBox();
+    for(auto filter : filters) {
+        filterRegion = filter->filterRegion(m_element, filterRegion);
+        std::map<std::string, int> results;
+        const auto first = static_cast<int>(m_nodes.size());
+        const auto source = first - 1; // the last step of the filter before, or the element
+        for(const auto& child : filter->children()) {
+            auto element = toSVGElement(child);
+            if(element == nullptr || !element->isFilterPrimitiveElement())
+                continue;
+            Node node{static_cast<const SVGFilterPrimitiveElement*>(element), {}, filterRegion, filterRegion, filter->primitiveUnits(), Rect::Invalid};
+            for(const auto& name : node.element->inputNames()) {
+                auto input = static_cast<int>(m_nodes.size()) - 1;
+                if(name == "SourceGraphic") {
+                    input = source;
+                } else if(name == "SourceAlpha") {
+                    input = source < 0 ? kSourceAlpha : alphaOf(source);
+                } else if(auto it = results.find(name); it != results.end()) {
+                    input = it->second;
+                }
+
+                node.inputs.push_back(input);
             }
 
-            node.inputs.push_back(input);
-        }
-
-        // By default a step covers what its inputs cover.
-        if(!node.inputs.empty() && element->id() != ElementID::FeTile
-            && std::all_of(node.inputs.begin(), node.inputs.end(), [](int input) { return input >= 0; })) {
-            node.region = Rect::Invalid;
-            for(auto input : node.inputs) {
-                node.region.unite(m_nodes[input].region);
+            // By default a step covers what its inputs cover.
+            if(!node.inputs.empty() && element->id() != ElementID::FeTile
+                && std::all_of(node.inputs.begin(), node.inputs.end(), [first](int input) { return input >= first; })) {
+                node.region = Rect::Invalid;
+                for(auto input : node.inputs) {
+                    node.region.unite(m_nodes[input].region);
+                }
             }
+
+            node.region = node.element->subregion(node.region, m_bbox, node.units);
+            const auto& result = element->getAttribute(PropertyID::Result);
+            if(!result.empty())
+                results[result] = static_cast<int>(m_nodes.size());
+            m_nodes.push_back(std::move(node));
         }
 
-        node.region = node.element->subregion(node.region, m_bbox, m_primitiveUnits);
-        const auto& result = element->getAttribute(PropertyID::Result);
-        if(!result.empty())
-            results[result] = static_cast<int>(m_nodes.size());
-        m_nodes.push_back(std::move(node));
+        // A filter with nothing to do, or with nowhere to do it, leaves nothing.
+        if(m_nodes.size() == static_cast<size_t>(first) || filterRegion.isEmpty()) {
+            m_nodes.clear();
+            return;
+        }
     }
 
-    if(m_nodes.empty() || m_region.isEmpty())
-        return;
+    // Most of the steps work along the axes of the element, so what is rotated is filtered first and rotated afterwards.
+    const auto& matrix = state.currentTransform().matrix();
+    const Size scale(m_transform.xScale(), m_transform.yScale());
+    if((matrix.b != 0.f || matrix.c != 0.f) && scale.w > 0.f && scale.h > 0.f
+        && !std::all_of(m_nodes.begin(), m_nodes.end(), [](const Node& node) { return node.element->worksInAnySpace(); })) {
+        // The rotation starts at a whole pixel, so the one of a right angle changes none.
+        const Point origin(std::floor(matrix.e), std::floor(matrix.f));
+        const Transform rotation(matrix.a / scale.w, matrix.b / scale.w, matrix.c / scale.h, matrix.d / scale.h, 0.f, 0.f);
+        const auto rest = rotation.inverse().mapPoint(matrix.e - origin.x, matrix.f - origin.y);
+        m_transform = Transform::translated(rest.x, rest.y) * Transform::scaled(scale.w, scale.h);
+        m_toDevice = Transform::translated(origin.x, origin.y) * rotation;
+        m_visibleExtents = m_toDevice.inverse().mapRect(m_visibleExtents);
+        m_isDeviceSpace = false;
+    }
 
     // Every step is computed only where something visible depends on it, from the last one back to the source.
-    FilterContext context;
-    prepareContext(context, state.currentTransform());
-    const auto region = state.currentTransform().mapRect(m_region);
     auto source = Rect::Invalid;
-    m_nodes.back().needed = visibleExtents.intersected(region);
+    m_nodes.back().needed = m_visibleExtents.intersected(m_transform.mapRect(filterRegion));
     m_workExtents = m_nodes.back().needed;
     for(size_t i = m_nodes.size(); i-- > 0;) {
         auto& node = m_nodes[i];
         if(node.needed.isEmpty())
             continue;
+        FilterContext context;
+        prepareContext(context, node);
+        const auto region = m_transform.mapRect(node.filterRegion);
         const auto reach = node.element->reach(context);
         if(node.element->dependsOnEdges()) {
             // These treat the edge of their area in a special way, so it is moved away from what is needed.
@@ -2224,8 +2306,8 @@ SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVG
 
         m_workExtents.unite(node.needed);
         for(auto input : node.inputs) {
-            if(input >= 0) {
-                m_nodes[input].needed.unite(needed);
+            if(stepOf(input) >= 0) {
+                m_nodes[stepOf(input)].needed.unite(needed);
             } else {
                 source.unite(needed);
             }
@@ -2240,6 +2322,12 @@ SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVG
     if(area > kMaxFilterPixels)
         m_scale = static_cast<float>(std::sqrt(kMaxFilterPixels / area));
     m_scale = std::min(m_scale, 16384.f / std::max(m_workExtents.w, m_workExtents.h));
+    if(m_scale < 1.f) {
+        m_transform.postScale(m_scale, m_scale);
+        m_toDevice.scale(1.f / m_scale, 1.f / m_scale);
+        m_isDeviceSpace = false;
+    }
+
     m_workExtents.scale(m_scale);
     if(source.isValid()) {
         source.scale(m_scale);
@@ -2249,15 +2337,15 @@ SVGFilterOperation::SVGFilterOperation(const SVGFilterElement* filter, const SVG
 
 SVGFilterOperation::~SVGFilterOperation() = default;
 
-void SVGFilterOperation::prepareContext(FilterContext& context, const Transform& transform) const
+void SVGFilterOperation::prepareContext(FilterContext& context, const Node& node) const
 {
-    context.transform = transform;
-    context.xScale = transform.xScale();
-    context.yScale = transform.yScale();
-    if(m_primitiveUnits == Units::ObjectBoundingBox) {
-        context.xUnit = m_bbox.w;
-        context.yUnit = m_bbox.h;
-    }
+    context.transform = m_transform;
+    context.xScale = m_transform.xScale();
+    context.yScale = m_transform.yScale();
+    const auto useBox = node.units == Units::ObjectBoundingBox;
+    context.origin = useBox ? Point(m_bbox.x, m_bbox.y) : Point();
+    context.xUnit = useBox ? m_bbox.w : 1.f;
+    context.yUnit = useBox ? m_bbox.h : 1.f;
 }
 
 std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) const
@@ -2266,13 +2354,12 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
         return Canvas::create(0.f, 0.f, 1.f, 1.f);
     const auto& source = *state.canvas();
     FilterContext context;
-    prepareContext(context, state.currentTransform());
     context.state = &state;
     context.canvas = enclosingRect(m_workExtents);
     const auto sourceRect = IntRect{source.x(), source.y(), source.x() + source.width(), source.y() + source.height()};
-    const auto region = enclosingRect(context.transform.mapRect(m_region));
+    const auto region = enclosingRect(m_transform.mapRect(m_nodes.front().filterRegion));
 
-    auto paintBounds = context.transform.mapRect(m_element->strokeBoundingBox());
+    auto paintBounds = m_transform.mapRect(m_element->strokeBoundingBox());
     paintBounds.inflate(1.f);
     auto graphic = std::make_shared<FilterImage>();
     graphic->subregion = region;
@@ -2291,8 +2378,8 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
         if(node.needed.isEmpty())
             continue;
         for(auto input : node.inputs) {
-            if(input >= 0) {
-                ++pending[input];
+            if(stepOf(input) >= 0) {
+                ++pending[stepOf(input)];
             }
         }
     }
@@ -2304,16 +2391,27 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
             continue;
         std::vector<FilterImagePtr> inputs;
         for(auto input : node.inputs) {
-            if(input >= 0) {
-                inputs.push_back(results[input]);
-                if(--pending[input] == 0) {
-                    results[input].reset();
+            if(const auto step = stepOf(input); step >= 0) {
+                inputs.push_back(results[step]);
+                if(input != step) {
+                    auto image = std::make_shared<FilterImage>(*results[step]);
+                    if(!image->storage.empty())
+                        image->pixels = image->storage.data();
+                    image->alphaOnly = true;
+                    image->color &= 0xFF000000;
+                    inputs.back() = std::move(image);
+                }
+
+                if(--pending[step] == 0) {
+                    results[step].reset();
                 }
             } else {
                 inputs.push_back(input == kSourceAlpha ? alpha : graphic);
             }
         }
 
+        prepareContext(context, node);
+        const auto region = enclosingRect(m_transform.mapRect(node.filterRegion));
         context.userSubregion = node.region;
         context.wholeSubregion = enclosingRect(context.transform.mapRect(context.userSubregion));
         auto needed = node.needed;
@@ -2324,7 +2422,8 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
 
     auto visible = m_visibleExtents;
     visible.scale(m_scale);
-    const auto output = enclosingRect(visible).intersected(region).intersected(context.canvas);
+    const auto& lastRegion = m_nodes.back().filterRegion;
+    const auto output = enclosingRect(visible).intersected(enclosingRect(m_transform.mapRect(lastRegion))).intersected(context.canvas);
     if(output.isEmpty())
         return Canvas::create(0.f, 0.f, 1.f, 1.f);
     auto canvas = Canvas::create(toRect(output));
@@ -2333,13 +2432,13 @@ std::shared_ptr<Canvas> SVGFilterOperation::apply(const SVGRenderState& state) c
         results.back()->load(y, output.x0, output.x1, pixels + static_cast<size_t>(y - output.y0) * output.width());
 
     // The subregions are aligned rectangles, so the slanted edges of a rotated region are cut here.
-    const auto& matrix = context.transform.matrix();
+    const auto& matrix = m_transform.matrix();
     if((matrix.b != 0.f || matrix.c != 0.f) && (matrix.a != 0.f || matrix.d != 0.f)) {
         auto mask = Canvas::create(toRect(output));
         Path path;
-        path.addRect(m_region);
+        path.addRect(lastRegion);
         mask->setColor(Color::White);
-        mask->fillPath(path, FillRule::NonZero, context.transform);
+        mask->fillPath(path, FillRule::NonZero, m_transform);
         canvas->blendCanvas(*mask, BlendMode::Dst_In, 1.f);
     }
 

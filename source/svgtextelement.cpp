@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <numeric>
 
 namespace lunasvg {
 
@@ -100,213 +101,212 @@ static float calculateBaselineOffset(const SVGTextPositioningElement* element)
     return offset;
 }
 
-static bool needsTextAnchorAdjustment(const SVGTextPositioningElement* element)
-{
-    auto direction = element->direction();
-    switch(element->text_anchor()) {
-    case TextAnchor::Start:
-        return direction == Direction::Rtl;
-    case TextAnchor::Middle:
-        return true;
-    case TextAnchor::End:
-        return direction == Direction::Ltr;
-    default:
-        assert(false);
-    }
-
-    return false;
-}
-
-static float calculateTextAnchorOffset(const SVGTextPositioningElement* element, float width)
-{
-    auto direction = element->direction();
-    switch(element->text_anchor()) {
-    case TextAnchor::Start:
-        if(direction == Direction::Ltr)
-            return 0.f;
-        return -width;
-    case TextAnchor::Middle:
-        return -width / 2.f;
-    case TextAnchor::End:
-        if(direction == Direction::Ltr)
-            return -width;
-        return 0.f;
-    default:
-        assert(false);
-    }
-
-    return 0.f;
-}
-
 using SVGTextFragmentIterator = SVGTextFragmentList::iterator;
 
-static float calculateTextChunkLength(SVGTextFragmentIterator begin, SVGTextFragmentIterator end, bool isVerticalText)
+float SVGTextFragment::start() const
+{
+    return (element->isVerticalWritingMode() ? y : x) - startOffset;
+}
+
+void SVGTextFragment::setStart(float value)
+{
+    (element->isVerticalWritingMode() ? y : x) = value + startOffset;
+}
+
+Transform SVGTextFragment::transform() const
+{
+    auto transform = Transform::rotated(angle, x, y);
+    if(lengthScale != 1.f) {
+        transform.translate(x, y);
+        transform.scale(isUpright ? 1.f : lengthScale, isUpright ? lengthScale : 1.f);
+        transform.translate(-x, -y);
+    }
+
+    return transform;
+}
+
+static float calculateTextChunkLength(SVGTextFragmentIterator begin, SVGTextFragmentIterator end)
 {
     float chunkLength = 0;
     const SVGTextFragment* lastFragment = nullptr;
     for(auto it = begin; it != end; ++it) {
         const SVGTextFragment& fragment = *it;
-        chunkLength += isVerticalText ? fragment.height : fragment.width;
-        if(!lastFragment) {
-            lastFragment = &fragment;
-            continue;
-        }
-
-        if(isVerticalText) {
-            chunkLength += fragment.y - (lastFragment->y + lastFragment->height);
-        } else {
-            chunkLength += fragment.x - (lastFragment->x + lastFragment->width);
-        }
-
+        chunkLength += fragment.advance;
+        if(lastFragment)
+            chunkLength += fragment.start() - (lastFragment->start() + lastFragment->advance);
         lastFragment = &fragment;
     }
 
+    if(lastFragment)
+        chunkLength += lastFragment->glyphs.trailingSpacing();
     return chunkLength;
+}
+
+// Puts the fragments in the order they are seen, which is not the one they are written when some of them go from right to left.
+static void reorderFragments(SVGTextFragmentIterator begin, SVGTextFragmentIterator end)
+{
+    const auto count = static_cast<size_t>(end - begin);
+    // How far each one is moved from where the previous one ends, which also moves the ones that follow it in the text.
+    std::vector<float> shifts(count, 0.f);
+    std::vector<size_t> order(count);
+    uint8_t highest = 0;
+    uint8_t lowestOdd = 255;
+    for(size_t i = 0; i < count; ++i) {
+        order[i] = i;
+        if(i > 0)
+            shifts[i] = shifts[i - 1] + begin[i].start() - begin[i - 1].start() - begin[i - 1].advance - begin[i - 1].glyphs.trailingSpacing();
+        highest = std::max(highest, begin[i].level);
+        if(begin[i].level % 2 == 1) {
+            lowestOdd = std::min(lowestOdd, begin[i].level);
+        }
+    }
+
+    if(highest == 0)
+        return;
+    for(auto level = highest; level >= lowestOdd; --level) {
+        for(size_t i = 0; i < count; ++i) {
+            const auto start = i;
+            while(i < count && begin[order[i]].level >= level)
+                ++i;
+            std::reverse(order.begin() + start, order.begin() + i);
+        }
+    }
+
+    auto current = begin->start();
+    const auto startsNewTextChunk = begin->startsNewTextChunk;
+    std::vector<SVGTextFragment> fragments;
+    fragments.reserve(count);
+    for(auto i : order) {
+        auto& fragment = begin[i];
+        // The space that goes after a letter is to its left when they go from right to left.
+        const auto spacing = fragment.glyphs.trailingSpacing();
+        const auto isRightToLeft = fragment.level % 2 == 1;
+        fragment.setStart(current + shifts[i] + (isRightToLeft ? spacing : 0.f));
+        current += fragment.advance + spacing;
+        fragment.startsNewTextChunk = false;
+        fragments.push_back(std::move(fragment));
+    }
+
+    fragments.front().startsNewTextChunk = startsNewTextChunk;
+    std::move(fragments.begin(), fragments.end(), begin);
 }
 
 static void handleTextChunk(SVGTextFragmentIterator begin, SVGTextFragmentIterator end)
 {
-    const SVGTextFragment& firstFragment = *begin;
-    const auto isVerticalText = firstFragment.element->isVerticalWritingMode();
-    if(firstFragment.element->hasAttribute(PropertyID::TextLength)) {
-        LengthContext lengthContext(firstFragment.element);
-        auto textLength = lengthContext.valueForLength(firstFragment.element->textLength());
-        auto chunkLength = calculateTextChunkLength(begin, end, isVerticalText);
+    // The first one in the text, whose attributes are used for all of them.
+    const auto element = begin->element;
+    for(auto it = begin; it != end;) {
+        auto next = std::find_if(it + 1, end, [](const auto& fragment) { return fragment.isPositioned; });
+        reorderFragments(it, next);
+        it = next;
+    }
+
+    const auto origin = begin->start();
+    if(element->hasAttribute(PropertyID::TextLength)) {
+        LengthContext lengthContext(element);
+        auto textLength = lengthContext.valueForLength(element->textLength());
+        auto chunkLength = calculateTextChunkLength(begin, end);
         if(textLength > 0.f && chunkLength > 0.f) {
             size_t numCharacters = 0;
-            for(auto it = begin; it != end; ++it) {
-                const SVGTextFragment& fragment = *it;
-                numCharacters += fragment.length;
-            }
-
-            if(firstFragment.element->lengthAdjust() == LengthAdjust::SpacingAndGlyphs) {
-                auto textLengthScale = textLength / chunkLength;
-                auto lengthAdjustTransform = Transform::translated(firstFragment.x, firstFragment.y);
-                if(isVerticalText) {
-                    lengthAdjustTransform.scale(1.f, textLengthScale);
-                } else {
-                    lengthAdjustTransform.scale(textLengthScale, 1.f);
-                }
-
-                lengthAdjustTransform.translate(-firstFragment.x, -firstFragment.y);
+            for(auto it = begin; it != end; ++it)
+                numCharacters += it->length;
+            if(element->lengthAdjust() == LengthAdjust::SpacingAndGlyphs) {
+                const auto scale = textLength / chunkLength;
                 for(auto it = begin; it != end; ++it) {
-                    SVGTextFragment& fragment = *it;
-                    fragment.lengthAdjustTransform = lengthAdjustTransform;
+                    const auto start = origin + (it->start() - origin) * scale;
+                    it->startOffset *= scale;
+                    it->advance *= scale;
+                    it->lengthScale = scale;
+                    it->setStart(start);
                 }
             } else if(numCharacters > 1) {
-                assert(firstFragment.element->lengthAdjust() == LengthAdjust::Spacing);
+                assert(element->lengthAdjust() == LengthAdjust::Spacing);
                 size_t characterOffset = 0;
                 auto textLengthShift = (textLength - chunkLength) / (numCharacters - 1);
                 for(auto it = begin; it != end; ++it) {
-                    SVGTextFragment& fragment = *it;
-                    if(isVerticalText) {
-                        fragment.y += textLengthShift * characterOffset;
-                    } else {
-                        fragment.x += textLengthShift * characterOffset;
-                    }
-
-                    characterOffset += fragment.length;
+                    it->setStart(it->start() + textLengthShift * characterOffset);
+                    characterOffset += it->length;
                 }
             }
         }
     }
 
-    if(needsTextAnchorAdjustment(firstFragment.element)) {
-        auto chunkLength = calculateTextChunkLength(begin, end, isVerticalText);
-        auto chunkOffset = calculateTextAnchorOffset(firstFragment.element, chunkLength);
-        for(auto it = begin; it != end; ++it) {
-            SVGTextFragment& fragment = *it;
-            if(isVerticalText) {
-                fragment.y += chunkOffset;
-            } else {
-                fragment.x += chunkOffset;
-            }
-        }
+    // Some can go back, beyond the start, and that also counts.
+    auto first = origin;
+    auto last = origin;
+    for(auto it = begin; it != end; ++it) {
+        const auto spacing = it->glyphs.trailingSpacing() * it->lengthScale;
+        const auto isRightToLeft = it->level % 2 == 1;
+        const auto start = it->start() - (isRightToLeft ? spacing : 0.f);
+        const auto stop = it->start() + it->advance + (isRightToLeft ? 0.f : spacing);
+        first = std::min({it == begin ? start : first, start, stop});
+        last = std::max({it == begin ? stop : last, start, stop});
+    }
+
+    const auto isLeftToRight = element->direction() == Direction::Ltr;
+    const auto anchor = element->text_anchor();
+    const auto shift = origin - (anchor == TextAnchor::Middle ? (first + last) / 2.f : (anchor == TextAnchor::Start) == isLeftToRight ? first : last);
+    for(auto it = begin; it != end && shift != 0.f; ++it) {
+        it->setStart(it->start() + shift);
     }
 }
 
-// The path of a <textPath>, as segments with the distance to their start.
-class TextPathGeometry {
+// The path of a <textPath>, with the distance where the text starts.
+class TextPathGeometry : public PathMeasure {
 public:
-    explicit TextPathGeometry(const SVGTextPathElement* element);
+    TextPathGeometry(const Path& path, const SVGElement* target, const SVGTextPathElement* element);
 
-    bool isEmpty() const { return m_segments.empty(); }
+    static std::unique_ptr<TextPathGeometry> create(const SVGTextPathElement* element);
+
     float startOffset() const { return m_startOffset; }
 
-    // Returns false beyond the ends.
+    // As the one of the path, which can be followed on its other side.
     bool pointAt(float distance, Point& point, float& angle) const;
 
 private:
-    struct Segment {
-        Point from;
-        Point to;
-        float start;
-        float length;
-    };
-
-    static void traverse(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int npoints);
-    std::vector<Segment> m_segments;
-    Point m_first;
-    Point m_current;
-    float m_length = 0.f;
     float m_startOffset = 0.f;
+    bool m_isReversed = false;
 };
 
-void TextPathGeometry::traverse(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int)
+TextPathGeometry::TextPathGeometry(const Path& path, const SVGElement* target, const SVGTextPathElement* element)
+    : PathMeasure(path, target ? target->localTransform() : Transform::Identity)
+    , m_isReversed(element->getAttribute(PropertyID::Side) == "right")
 {
-    auto self = static_cast<TextPathGeometry*>(closure);
-    if(command == PLUTOVG_PATH_COMMAND_MOVE_TO) {
-        self->m_first = self->m_current = Point(points[0].x, points[0].y);
-        return;
-    }
-
-    const auto to = command == PLUTOVG_PATH_COMMAND_CLOSE ? self->m_first : Point(points[0].x, points[0].y);
-    const auto length = std::hypot(to.x - self->m_current.x, to.y - self->m_current.y);
-    if(length > 0.f) {
-        self->m_segments.push_back({self->m_current, to, self->m_length, length});
-        self->m_length += length;
-    }
-
-    self->m_current = to;
-}
-
-TextPathGeometry::TextPathGeometry(const SVGTextPathElement* element)
-{
-    auto target = element->getTargetElement(element->document());
-    if(target == nullptr || !target->isGeometryElement())
-        return;
-    Path path;
-    static_cast<SVGGeometryElement*>(target)->updateShape(path);
-    if(path.isNull())
-        return;
-    // Its own copy, because the path of an element is shared.
-    auto copy = plutovg_path_clone(path.data());
-    auto transform = target->localTransform();
-    plutovg_path_transform(copy, &transform.matrix());
-    plutovg_path_traverse_flatten(copy, traverse, this);
-    plutovg_path_destroy(copy);
-
     const auto& offset = element->startOffset();
     if(offset.isPercent()) {
-        m_startOffset = offset.value().value() * m_length / 100.f;
+        m_startOffset = offset.value().value() * length() / 100.f;
     } else {
         LengthContext lengthContext(element);
         m_startOffset = lengthContext.valueForLength(offset);
-        std::string_view pathLength(target->getAttribute(PropertyID::PathLength));
+        std::string_view pathLength(target ? target->getAttribute(PropertyID::PathLength) : emptyString);
         if(float value = 0.f; parseNumber(pathLength, value))
-            m_startOffset = value > 0.f ? m_startOffset * m_length / value : m_length + 1.f;
+            m_startOffset = value > 0.f ? m_startOffset * length() / value : length() + 1.f;
     }
+}
+
+std::unique_ptr<TextPathGeometry> TextPathGeometry::create(const SVGTextPathElement* element)
+{
+    Path path;
+    const SVGElement* target = nullptr;
+    if(const auto& data = element->getAttribute(PropertyID::Path); !data.empty())
+        path.parse(data.data(), data.length()); // what goes before an error is used
+    if(path.isNull() || path.isEmpty()) {
+        path = Path();
+        const auto shape = element->getTargetElement(element->document());
+        if(shape && shape->isGeometryElement())
+            static_cast<SVGGeometryElement*>(shape)->updateShape(path);
+        target = shape;
+    }
+
+    return path.isNull() ? nullptr : std::make_unique<TextPathGeometry>(path, target, element); // without it, the text is not drawn
 }
 
 bool TextPathGeometry::pointAt(float distance, Point& point, float& angle) const
 {
-    if(m_segments.empty() || distance < 0.f || distance > m_length)
+    if(!PathMeasure::pointAt(m_isReversed ? length() - distance : distance, point, angle))
         return false;
-    auto it = std::upper_bound(m_segments.begin(), m_segments.end(), distance, [](float value, const Segment& segment) { return value < segment.start; });
-    const auto& segment = *std::prev(it);
-    const auto t = std::min(1.f, (distance - segment.start) / segment.length);
-    point = Point(segment.from.x + (segment.to.x - segment.from.x) * t, segment.from.y + (segment.to.y - segment.from.y) * t);
-    angle = std::atan2(segment.to.y - segment.from.y, segment.to.x - segment.from.x);
+    if(m_isReversed)
+        angle += PLUTOVG_PI;
     return true;
 }
 
@@ -332,26 +332,33 @@ static void placeOnPaths(SVGTextFragmentList& fragments)
             continue;
         if(element != current) {
             current = element;
-            geometry = std::make_unique<TextPathGeometry>(element);
+            geometry = TextPathGeometry::create(element);
         }
 
+        // The line is turned around the middle of the character, which is the point that is on the path.
+        const auto isVerticalText = fragment.element->isVerticalWritingMode();
+        const auto middle = fragment.start() + fragment.advance / 2.f;
         Point point;
         float angle = 0.f;
-        const auto half = fragment.width / 2.f;
-        if(!geometry->pointAt(geometry->startOffset() + fragment.x + half, point, angle)) {
-            geometry->pointAt(0.f, point, angle);
+        if(geometry == nullptr || !geometry->pointAt(geometry->startOffset() + middle, point, angle)) {
+            if(geometry)
+                geometry->pointAt(0.f, point, angle);
             fragment.x = point.x;
             fragment.y = point.y;
             fragment.width = 0.f;
-            fragment.length = 0;
+            fragment.height = 0.f;
+            fragment.glyphs = GlyphRun();
             continue;
         }
 
+        if(isVerticalText)
+            angle -= PLUTOVG_PI / 2.f;
         const auto cos = std::cos(angle);
         const auto sin = std::sin(angle);
-        const auto normal = fragment.y;
-        fragment.x = point.x - half * cos - normal * sin;
-        fragment.y = point.y - half * sin + normal * cos;
+        const auto dx = fragment.x - (isVerticalText ? 0.f : middle);
+        const auto dy = fragment.y - (isVerticalText ? middle : 0.f);
+        fragment.x = point.x + dx * cos - dy * sin;
+        fragment.y = point.y + dx * sin + dy * cos;
         fragment.angle += angle * 180.f / PLUTOVG_PI;
     }
 }
@@ -393,8 +400,13 @@ void SVGTextFragmentsBuilder::build(const SVGTextElement* textElement)
     }
 
     std::u32string_view wholeText(m_text);
+    const auto levels = bidiLevels(wholeText, textElement->direction() == Direction::Rtl);
+    std::vector<float> spacing(m_text.length(), 0.f);
     const SVGTextPathElement* currentPath = nullptr;
-    for(const auto& textPosition : m_textPositions) {
+    uint32_t script = 0;
+    size_t contextOffset = 0;
+    for(size_t positionIndex = 0; positionIndex < m_textPositions.size(); ++positionIndex) {
+        const auto& textPosition = m_textPositions[positionIndex];
         if(!textPosition.node->isTextNode() || textPosition.startOffset == textPosition.endOffset)
             continue;
         auto element = toSVGTextPositioningElement(textPosition.node->parentElement());
@@ -405,69 +417,145 @@ void SVGTextFragmentsBuilder::build(const SVGTextElement* textElement)
         const auto textPath = enclosingTextPath(element);
         const auto isPathStart = textPath != currentPath;
         if(isPathStart) {
-            currentPath = textPath;
             if(textPath) {
                 m_x = 0.f;
                 m_y = 0.f;
+            } else if(const auto geometry = TextPathGeometry::create(currentPath)) {
+                // The text goes on where the path ends.
+                Point point;
+                float angle;
+                geometry->pointAt(geometry->length(), point, angle);
+                m_x = point.x;
+                m_y = point.y;
             }
+
+            currentPath = textPath;
         }
 
+        const auto baselineOffset = calculateBaselineOffset(element);
         SVGTextFragment fragment(element);
-        auto isUprightFragment = false;
-        auto recordTextFragment = [&](auto startOffset, auto endOffset) {
-            auto text = wholeText.substr(startOffset, endOffset - startOffset);
-            fragment.offset = startOffset;
-            fragment.length = text.length();
-            fragment.font = font;
-            fragment.width = font.measureText(text);
-            fragment.height = font.height() + font.lineGap();
-            if(isVerticalText) {
-                m_y += isUprightFragment ? font.size() : isUprightText ? fragment.height : fragment.width;
-            } else {
-                m_x += fragment.width;
+        auto isColor = false;
+        auto isSmallCapital = false;
+        auto recordTextFragment = [&](auto startOffset, auto endOffset, bool isJoined) {
+            fragment.length = 0;
+            for(auto offset = startOffset; offset < endOffset; ++offset) {
+                if(offset == startOffset || !isClusterContinuation(wholeText, offset)) {
+                    ++fragment.length;
+                }
             }
 
+            fragment.level = levels.empty() ? 0 : levels[startOffset];
+            // The letters are not joined to the ones of another place.
+            auto next = m_characterPositions.find(endOffset);
+            const auto isNextPositioned = !textPath && next != m_characterPositions.end() && (next->second.x || next->second.y);
+            TextStyle style;
+            style.script = script;
+            style.weight = element->fontWeight();
+            style.isItalic = element->isItalic();
+            style.isRightToLeft = fragment.level % 2 == 1;
+            style.isColor = isColor || font.face().get() == elementFont.face().get();
+            style.features = &element->fontFeatures();
+            std::vector<FontFeature> verticalFeatures;
+            if(fragment.isUpright && !isUprightText) {
+                verticalFeatures = element->fontFeatures();
+                verticalFeatures.push_back({0x76657274, 1}); // 'vert', the forms that marks have in a vertical text
+                style.features = &verticalFeatures;
+            }
+
+            fragment.glyphs = GlyphRun(isNextPositioned ? wholeText.substr(0, endOffset) : wholeText, contextOffset, startOffset, endOffset - startOffset, font, style, spacing.data());
+            fragment.width = fragment.glyphs.width();
+            if(isJoined && !style.isRightToLeft) {
+                // Two letters can be closer than others, even if each one is drawn apart.
+                auto nextEnd = endOffset + 1;
+                while(nextEnd < wholeText.length() && isClusterContinuation(wholeText, nextEnd))
+                    ++nextEnd;
+                m_advances.resize(wholeText.length());
+                std::fill(m_advances.begin() + startOffset, m_advances.begin() + nextEnd, 0.f);
+                GlyphRun(wholeText, contextOffset, startOffset, nextEnd - startOffset, font, style, spacing.data(), m_advances.data());
+                if(m_advances[endOffset] != 0.f) {
+                    fragment.width = std::accumulate(m_advances.begin() + startOffset, m_advances.begin() + endOffset, -fragment.glyphs.trailingSpacing());
+                }
+            }
+
+            fragment.height = font.height() + font.lineGap();
+            fragment.decorationOffset = 0.f;
+            if(fragment.isUpright && !isUprightText) {
+                fragment.x -= fragment.width / 2.f;
+                fragment.decorationOffset = m_x - fragment.x;
+            }
+
+            fragment.decorationOffset += baselineOffset;
+            fragment.advance = !fragment.isUpright ? fragment.width : isUprightText ? fragment.height : font.size();
+            (isVerticalText ? m_y : m_x) += fragment.advance + fragment.glyphs.trailingSpacing();
             m_fragments.push_back(fragment);
         };
 
         auto needsTextLengthSpacing = element->lengthAdjust() == LengthAdjust::Spacing && element->hasAttribute(PropertyID::TextLength);
-        auto baselineOffset = calculateBaselineOffset(element);
         auto startOffset = textPosition.startOffset;
         auto textOffset = textPosition.startOffset;
         auto didStartTextFragment = false;
-        auto applySpacingToNextCharacter = false;
         auto lastCharacter = 0u;
         auto lastAngle = 0.f;
         while(textOffset < textPosition.endOffset) {
             SVGCharacterPosition characterPosition;
             if(auto it = m_characterPositions.find(m_characterOffset); it != m_characterPositions.end()) {
                 characterPosition = it->second;
-                if(textPath) {
+                // Along a path there is only one dimension.
+                if(textPath && (isVerticalText || !characterPosition.isOnPath))
                     characterPosition.x.reset();
+                if(textPath && (!isVerticalText || !characterPosition.isOnPath)) {
                     characterPosition.y.reset();
                 }
             }
 
             auto currentCharacter = wholeText.at(textOffset);
+            const auto isUpright = isVerticalText && (isUprightText || isUprightCharacter(currentCharacter));
             auto angle = characterPosition.rotate.value_or(0);
             auto dx = characterPosition.dx.value_or(0);
             auto dy = characterPosition.dy.value_or(0);
 
-            auto shouldStartNewFragment = textPath || needsTextLengthSpacing || isVerticalText || applySpacingToNextCharacter
+            auto shouldStartNewFragment = textPath || needsTextLengthSpacing || isUpright || (isVerticalText && fragment.isUpright)
                 || characterPosition.x || characterPosition.y || dx || dy || angle || angle != lastAngle;
             // Accents stay with their letter.
-            const auto isMark = (currentCharacter >= 0x300 && currentCharacter <= 0x36F) || (currentCharacter >= 0x20D0 && currentCharacter <= 0x20F0);
-            auto nextFont = isMark && textOffset > textPosition.startOffset ? font : element->fontForCharacter(currentCharacter);
-            const auto isFontChange = nextFont.face().get() != font.face().get();
+            const auto isContinuation = textOffset > textPosition.startOffset && isClusterContinuation(wholeText, textOffset);
+            auto nextFont = isContinuation ? font : fontForText(elementFont, element->fontWeight(), element->isItalic(), wholeText, textOffset);
+            if(isContinuation) {
+                if(isSmallCapital)
+                    m_text[textOffset] = changeCase(currentCharacter, true);
+            } else {
+                // The capitals of the font, smaller, if it does not have others.
+                const auto capital = changeCase(currentCharacter, true);
+                isSmallCapital = (element->fontVariant() & FontVariantSmallCaps) && (capital != currentCharacter || (element->fontVariant() & FontVariantAllSmallCaps)) && !hasSmallCapitals(nextFont);
+                if(isSmallCapital) {
+                    m_text[textOffset] = capital;
+                    nextFont = Font(nextFont.face(), elementFont.size() * 0.7f);
+                }
+            }
+
+            const auto isFontChange = nextFont.face().get() != font.face().get() || nextFont.size() != font.size();
+            const auto nextScript = scriptOfCharacter(currentCharacter);
+            const auto isScriptChange = nextScript && script && nextScript != script;
+            const auto isLevelChange = !levels.empty() && textOffset > 0 && levels[textOffset] != levels[textOffset - 1];
+            auto isJoined = !isFontChange && !characterPosition.x && !characterPosition.y;
+            if(isContinuation) {
+                shouldStartNewFragment = false;
+            } else if(isScriptChange || isLevelChange || isColorEmoji(wholeText, textOffset) != isColor) {
+                shouldStartNewFragment = true;
+                isJoined = false;
+            }
+
             shouldStartNewFragment = shouldStartNewFragment || isFontChange;
             if(shouldStartNewFragment && didStartTextFragment) {
-                recordTextFragment(startOffset, textOffset);
-                applySpacingToNextCharacter = false;
+                recordTextFragment(startOffset, textOffset, isJoined);
                 startOffset = textOffset;
             }
 
             if(isFontChange)
                 font = nextFont;
+            if(nextScript)
+                script = nextScript;
+            if(!isContinuation)
+                isColor = isColorEmoji(wholeText, textOffset);
             auto startsNewTextChunk = (characterPosition.x || characterPosition.y || isPathStart) && textOffset == textPosition.startOffset;
             if(startsNewTextChunk || shouldStartNewFragment || !didStartTextFragment) {
                 m_x = dx + characterPosition.x.value_or(m_x);
@@ -475,37 +563,28 @@ void SVGTextFragmentsBuilder::build(const SVGTextElement* textElement)
                 fragment.x = isVerticalText ? m_x + baselineOffset : m_x;
                 fragment.y = isVerticalText ? m_y : m_y - baselineOffset;
                 fragment.angle = angle;
-                isUprightFragment = isVerticalText && !isUprightText && isUprightCharacter(currentCharacter);
-                if(isVerticalText) {
-                    if(isUprightFragment) {
-                        fragment.x = m_x - font.measureText(wholeText.substr(textOffset, 1)) / 2.f;
-                        fragment.y += font.size() * 0.88f;
-                    } else if(isUprightText) {
-                        fragment.y += font.height();
-                    } else {
-                        fragment.angle += 90.f;
-                    }
+                fragment.isUpright = isUpright;
+                fragment.startOffset = 0.f;
+                if(isUpright) {
+                    fragment.startOffset = isUprightText ? font.height() : font.size() * 0.88f;
+                    fragment.y += fragment.startOffset;
+                    if(!isUprightText)
+                        fragment.x = m_x + (font.ascent() + font.descent() - elementFont.ascent() - elementFont.descent()) / 2.f; // the middle of the character
+                } else if(isVerticalText) {
+                    fragment.angle += 90.f;
                 }
 
                 fragment.startsNewTextChunk = startsNewTextChunk;
+                if(characterPosition.x || characterPosition.y)
+                    contextOffset = textOffset;
+                fragment.isPositioned = characterPosition.x || characterPosition.y || startsNewTextChunk;
                 didStartTextFragment = true;
             }
 
-            auto spacing = element->letter_spacing();
-            if(currentCharacter && lastCharacter && element->word_spacing()) {
-                if(currentCharacter == ' ' && lastCharacter != ' ') {
-                    spacing += element->word_spacing();
-                }
-            }
-
-            if(spacing) {
-                applySpacingToNextCharacter = true;
-                if(isVerticalText) {
-                    m_y += spacing;
-                } else {
-                    m_x += spacing;
-                }
-            }
+            if(!isCursiveScript(nextScript))
+                spacing[textOffset] = element->letter_spacing();
+            if(currentCharacter == ' ' && lastCharacter && lastCharacter != ' ')
+                spacing[textOffset] += element->word_spacing();
 
             lastAngle = angle;
             lastCharacter = currentCharacter;
@@ -513,7 +592,21 @@ void SVGTextFragmentsBuilder::build(const SVGTextElement* textElement)
             ++m_characterOffset;
         }
 
-        recordTextFragment(startOffset, textOffset);
+        // The letters of the next element can also be closer.
+        auto isJoined = false;
+        for(auto next = positionIndex + 1; next < m_textPositions.size() && textPosition.endOffset < wholeText.length(); ++next) {
+            const auto& nextPosition = m_textPositions[next];
+            if(!nextPosition.node->isTextNode() || nextPosition.startOffset == nextPosition.endOffset)
+                continue;
+            const auto nextElement = toSVGTextPositioningElement(nextPosition.node->parentElement());
+            const auto it = m_characterPositions.find(nextPosition.startOffset);
+            isJoined = !isSmallCapital && nextElement->font().face().get() == font.face().get() && nextElement->font().size() == font.size()
+                && nextElement->fontWeight() == element->fontWeight() && nextElement->isItalic() == element->isItalic() && enclosingTextPath(nextElement) == textPath
+                && (it == m_characterPositions.end() || (!it->second.x && !it->second.y));
+            break;
+        }
+
+        recordTextFragment(startOffset, textOffset, isJoined);
     }
 
     if(m_fragments.empty())
@@ -549,18 +642,22 @@ void SVGTextFragmentsBuilder::handleText(const SVGTextNode* node)
     plutovg_text_iterator_init(&it, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF8);
     while(plutovg_text_iterator_has_next(&it)) {
         auto currentCharacter = plutovg_text_iterator_next(&it);
-        // These have no shape of their own, they only change how others are joined or laid out.
-        if(currentCharacter == 0xAD || (currentCharacter >= 0x200B && currentCharacter <= 0x200F) || (currentCharacter >= 0x202A && currentCharacter <= 0x202E)
-            || (currentCharacter >= 0x2060 && currentCharacter <= 0x206F) || (currentCharacter >= 0xFE00 && currentCharacter <= 0xFE0F) || currentCharacter == 0xFEFF) {
-            continue;
-        }
-
         if(currentCharacter == '\t' || currentCharacter == '\n' || currentCharacter == '\r')
             currentCharacter = ' ';
         if(currentCharacter == ' ' && lastCharacter == ' ' && element->white_space() == WhiteSpace::Default)
             continue;
-        m_text.push_back(currentCharacter);
+        const auto isWordStart = lastCharacter == ' ';
         lastCharacter = currentCharacter;
+        const auto textTransform = element->textTransform();
+        if(textTransform == TextTransform::Uppercase || (textTransform == TextTransform::Capitalize && isWordStart)) {
+            if(currentCharacter == 0xDF) // the German one that is two letters
+                m_text.push_back('S');
+            currentCharacter = currentCharacter == 0xDF ? 'S' : changeCase(currentCharacter, true);
+        } else if(textTransform == TextTransform::Lowercase) {
+            currentCharacter = changeCase(currentCharacter, false);
+        }
+
+        m_text.push_back(currentCharacter);
     }
 
     if(startOffset < m_text.length()) {
@@ -607,6 +704,9 @@ void SVGTextFragmentsBuilder::fillCharacterPositions(const SVGTextPosition& posi
         return;
     }
 
+    // The ones of the <textPath> itself are not used.
+    const auto isPath = element->id() == ElementID::TextPath;
+    const auto isOnPath = !isPath && enclosingTextPath(element);
     LengthContext lengthContext(element);
     std::optional<float> lastRotation;
     for(auto offset = position.startOffset; offset < position.endOffset; ++offset) {
@@ -614,9 +714,11 @@ void SVGTextFragmentsBuilder::fillCharacterPositions(const SVGTextPosition& posi
         if(index >= xListSize && index >= yListSize && index >= dxListSize && index >= dyListSize && index >= rotateListSize)
             break;
         auto& characterPosition = m_characterPositions[offset];
-        if(index < xListSize)
+        if((index < xListSize || index < yListSize) && !isPath)
+            characterPosition.isOnPath = isOnPath;
+        if(index < xListSize && !isPath)
             characterPosition.x = lengthContext.valueForLength(xList[index], LengthDirection::Horizontal);
-        if(index < yListSize)
+        if(index < yListSize && !isPath)
             characterPosition.y = lengthContext.valueForLength(yList[index], LengthDirection::Vertical);
         if(index < dxListSize)
             characterPosition.dx = lengthContext.valueForLength(dxList[index], LengthDirection::Horizontal);
@@ -655,10 +757,16 @@ SVGTextPositioningElement::SVGTextPositioningElement(Document* document, Element
     addProperty(m_lengthAdjust);
 }
 
+static TextDecorationStyle parseTextDecorationStyle(std::string_view input)
+{
+    return input == "double" ? TextDecorationStyle::Double : input == "dotted" ? TextDecorationStyle::Dotted : input == "dashed" ? TextDecorationStyle::Dashed
+        : input == "wavy" ? TextDecorationStyle::Wavy : TextDecorationStyle::Solid;
+}
+
 void SVGTextPositioningElement::layoutElement(const SVGLayoutState& state)
 {
     m_font = state.font();
-    m_bold = state.font_weight() == FontWeight::Bold;
+    m_font_weight = state.font_weight_number();
     m_italic = state.font_style() == FontStyle::Italic;
     m_fill = getPaintServer(state.fill(), state.fill_opacity());
     m_stroke = getPaintServer(state.stroke(), state.stroke_opacity());
@@ -667,7 +775,41 @@ void SVGTextPositioningElement::layoutElement(const SVGLayoutState& state)
     LengthContext lengthContext(this);
     m_strokeData = getStrokeData(state);
     m_paint_order = state.paint_order();
-    m_text_decoration = state.text_decoration();
+    m_fontVariant = state.font_variant();
+    m_fontFeatures = lunasvg::fontFeatures(m_fontVariant, state.font_kerning(), state.font_feature_settings());
+    m_decorations.clear();
+    if(state.text_decoration()) {
+        for(auto current = &state; current; current = current->parent()) {
+            if(current->own_text_decoration()) {
+                // In the text of SVG the lines have the color of the letters.
+                const auto element = current->element();
+                auto style = TextDecorationStyle::Solid;
+                auto thickness = m_font.size() / 10.f;
+                for(auto id : {PropertyID::Text_Decoration, PropertyID::Text_Decoration_Style, PropertyID::Text_Decoration_Thickness}) {
+                    for(auto word : splitCss(element->getAttribute(id))) {
+                        Length length;
+                        if(word == "solid" || parseTextDecorationStyle(word) != TextDecorationStyle::Solid)
+                            style = parseTextDecorationStyle(word);
+                        else if(length.parse(word, LengthNegativeMode::Forbid)) {
+                            thickness = length.units() == LengthUnits::Percent ? length.value() * m_font.size() / 100.f : LengthContext(element).valueForLength(length, LengthDirection::Diagonal);
+                        }
+                    }
+                }
+
+                m_decorations.push_back({current->own_text_decoration(), style, thickness, getPaintServer(current->fill(), current->fill_opacity()), getPaintServer(current->stroke(), current->stroke_opacity()), getStrokeData(*current)});
+            }
+        }
+
+        std::reverse(m_decorations.begin(), m_decorations.end());
+    }
+
+    const SVGElement* shadowed = this;
+    while(shadowed && !shadowed->hasAttribute(PropertyID::Text_Shadow))
+        shadowed = shadowed->parentElement();
+    m_shadows.clear();
+    if(shadowed)
+        m_shadows = parseShadows(shadowed, PropertyID::Text_Shadow, state.color());
+    m_text_transform = state.text_transform();
     auto spacing = [&](const Length& length) {
         if(length.units() == LengthUnits::Percent)
             return length.value() * m_font.size() / 100.f;
@@ -687,6 +829,25 @@ void SVGTextPositioningElement::layoutElement(const SVGLayoutState& state)
     m_direction = state.direction();
 }
 
+static const SVGElement* textOf(const SVGElement* element)
+{
+    while(element && element->id() != ElementID::Text)
+        element = element->parentElement();
+    return element;
+}
+
+Rect SVGTextPositioningElement::fillBoundingBox() const
+{
+    const auto text = textOf(this);
+    return text ? text->fillBoundingBox() : Rect::Empty;
+}
+
+Rect SVGTextPositioningElement::strokeBoundingBox() const
+{
+    const auto text = textOf(this);
+    return text ? text->strokeBoundingBox() : Rect::Empty;
+}
+
 float SVGTextPositioningElement::convertBaselineOffset(const BaselineShift& baselineShift) const
 {
     if(baselineShift.type() == BaselineShift::Type::Baseline)
@@ -701,7 +862,7 @@ float SVGTextPositioningElement::convertBaselineOffset(const BaselineShift& base
     if(length.units() == LengthUnits::Percent)
         return length.value() * m_font.size() / 100.f;
     if(length.units() == LengthUnits::Ex)
-        return length.value() * m_font.size() / 2.f;
+        return length.value() * m_font.xHeight();
     if(length.units() == LengthUnits::Em)
         return length.value() * m_font.size();
     return length.value();
@@ -742,69 +903,182 @@ void SVGTextElement::render(SVGRenderState& state) const
         newState->setColor(Color::White);
     }
 
-    std::u32string_view wholeText(m_text);
-    for(const auto& fragment : m_fragments) {
-        if(fragment.element->isVisibilityHidden())
+    renderFragments(newState, 0, m_fragments.size(), this);
+    newState.endGroup(blendInfo);
+}
+
+void SVGTextElement::renderFragments(SVGRenderState& state, size_t begin, size_t end, const SVGElement* container) const
+{
+    // The element inside the container, if any, that has effects of its own.
+    auto groupOf = [&](const SVGTextFragment& fragment) {
+        const SVGElement* group = nullptr;
+        for(const SVGElement* element = fragment.element; element && element != container; element = element->parentElement()) {
+            if(element->clipper() || element->hasClipShape() || SVGBlendInfo(element).requiresCompositing(state.mode())) {
+                group = element;
+            }
+        }
+
+        return group;
+    };
+
+    for(auto index = begin; index < end;) {
+        const auto group = groupOf(m_fragments[index]);
+        if(group == nullptr) {
+            renderFragment(state, index++);
             continue;
-        auto transform = newState.currentTransform() * Transform::rotated(fragment.angle, fragment.x, fragment.y) * fragment.lengthAdjustTransform;
-        auto text = wholeText.substr(fragment.offset, fragment.length);
-        auto origin = Point(fragment.x, fragment.y);
+        }
 
-        const auto& font = fragment.font;
-        if(newState.mode() == SVGRenderMode::Clipping) {
-            newState->fillText(text, font, origin, transform);
-        } else {
-            const auto& fill = fragment.element->fill();
-            const auto& stroke = fragment.element->stroke();
-            const auto decoration = fragment.element->isVerticalWritingMode() ? 0 : fragment.element->text_decoration();
-            const auto thickness = font.size() / 10.f;
-            auto drawLine = [&](float y) {
-                // Up to the next fragment, which can be separated by the letter spacing.
-                auto width = fragment.width;
-                if(auto next = &fragment + 1; next < m_fragments.data() + m_fragments.size() && next->element == fragment.element
-                    && next->y == fragment.y && !next->startsNewTextChunk && next->x > fragment.x && fragment.angle == 0.f) {
-                    width = next->x - fragment.x;
-                }
+        const auto first = index;
+        while(index < end && groupOf(m_fragments[index]) == group)
+            ++index;
+        SVGBlendInfo blendInfo(group);
+        SVGRenderState newState(group, state, Transform::Identity);
+        newState.beginGroup(blendInfo);
+        if(newState.mode() == SVGRenderMode::Clipping)
+            newState->setColor(Color::White);
+        renderFragments(newState, first, index, group);
+        newState.endGroup(blendInfo);
+    }
+}
 
-                Path path;
-                path.addRect(fragment.x, fragment.y + y, width, thickness);
-                if(fragment.length > 0 && fill.applyPaint(newState)) {
-                    newState->fillPath(path, FillRule::NonZero, transform);
+void SVGTextElement::renderFragment(SVGRenderState& state, size_t index) const
+{
+    const auto& fragment = m_fragments[index];
+    if(fragment.element->isVisibilityHidden())
+        return;
+    const auto transform = state.currentTransform() * fragment.transform();
+    const auto origin = Point(fragment.x, fragment.y);
+    const auto& glyphs = fragment.glyphs;
+    const auto& font = glyphs.font();
+    if(state.mode() == SVGRenderMode::Clipping) {
+        if(glyphs.hasColors())
+            glyphs.drawColors(*state, nullptr, 1.f, Color::White, origin, transform);
+        else
+            glyphs.fill(*state, origin, transform);
+        return;
+    }
+
+    const auto& fill = fragment.element->fill();
+    const auto& stroke = fragment.element->stroke();
+    const auto order = fragment.element->paint_order();
+    const auto isVertical = fragment.element->isVerticalWritingMode();
+
+    // The first one is above the rest.
+    auto drawShadows = [&](const Rect& bounds, const Transform& shapeTransform, float opacity, const std::function<void(Canvas&, const Transform&, const Color*)>& draw) {
+        const auto& shadows = fragment.element->shadows();
+        for(auto shadow = shadows.rbegin(); shadow != shadows.rend(); ++shadow) {
+            const auto shadowTransform = shapeTransform * Transform::translated(shadow->x, shadow->y);
+            const auto color = shadow->color.colorWithAlpha(opacity);
+            renderShadow(*shadow, bounds, *state, shadowTransform, [&](Canvas& canvas) {
+                canvas.setColor(color);
+                draw(canvas, shadowTransform, &color);
+            });
+        }
+    };
+
+    auto drawLines = [&](int line) {
+        for(const auto& decoration : fragment.element->decorations()) {
+            if(glyphs.isEmpty() || !(decoration.lines & line))
+                continue;
+            // Up to the next fragment, which can be separated by the letter spacing.
+            auto width = fragment.advance + fragment.glyphs.trailingSpacing() * fragment.lengthScale;
+            if(index + 1 < m_fragments.size()) {
+                const auto& next = m_fragments[index + 1];
+                const auto isSameLine = isVertical ? next.x + next.decorationOffset == fragment.x + fragment.decorationOffset || next.isUpright != fragment.isUpright : next.y == fragment.y;
+                if(next.element == fragment.element && !next.startsNewTextChunk && isSameLine && next.start() > fragment.start() && fragment.angle == (isVertical && !fragment.isUpright ? 90.f : 0.f)) {
+                    width = next.start() - fragment.start();
                 }
+            }
+
+            // In a vertical text it goes beyond what hangs below the baseline of the letters lying down.
+            const auto thickness = decoration.thickness;
+            auto y = -font.ascent() / 3.f - thickness / 2.f;
+            if(line == TextDecorationUnderline)
+                y = isVertical ? -font.descent() : thickness / 2.f;
+            else if(line == TextDecorationOverline)
+                y = isVertical ? -font.ascent() : -font.ascent() - thickness;
+            auto start = origin;
+            auto lineTransform = state.currentTransform() * Transform::rotated(fragment.angle, fragment.x, fragment.y);
+            if(fragment.isUpright) {
+                start = Point(fragment.x + fragment.decorationOffset, fragment.y - fragment.startOffset);
+                lineTransform = lineTransform * Transform::rotated(90.f, start.x, start.y);
+            }
+
+            const Rect rect(start.x, start.y + y, width, thickness);
+            const auto skipsInk = line != TextDecorationLineThrough && !isVertical;
+            auto draw = [&](Canvas& canvas, const Transform& transform, const StrokeData* outline) {
+                paintDecoration(decoration.style, rect, line == TextDecorationOverline, skipsInk ? &glyphs : nullptr, origin, fragment.lengthScale, canvas, transform, [&](const Path& path, const StrokeData* stroke) {
+                    if(stroke || outline)
+                        canvas.strokePath(path, stroke ? *stroke : *outline, transform);
+                    else {
+                        canvas.fillPath(path, FillRule::NonZero, transform);
+                    }
+                });
             };
 
-            if(decoration & TextDecorationUnderline)
-                drawLine(thickness / 2.f);
-            if(decoration & TextDecorationOverline)
-                drawLine(-font.ascent());
-            for(auto phase : fragment.element->paint_order()) {
-                if(phase == PaintPhase::Fill && fill.applyPaint(newState)) {
-                    newState->fillText(text, font, origin, transform);
-                } else if(phase == PaintPhase::Stroke && stroke.applyPaint(newState)) {
-                    newState->strokeText(text, fragment.element->strokeData(), font, origin, transform);
+            for(auto phase : order) {
+                const auto isFill = phase == PaintPhase::Fill;
+                const auto& paint = isFill ? decoration.fill : decoration.stroke;
+                if((!isFill && phase != PaintPhase::Stroke) || !paint.isRenderable())
+                    continue;
+                const auto outline = isFill ? nullptr : &decoration.strokeData;
+                auto bounds = rect;
+                bounds.inflate(thickness * 6.f + 4.f + (outline ? outline->lineWidth() * 2.f : 0.f));
+                drawShadows(bounds, lineTransform, paint.opacity(), [&](Canvas& canvas, const Transform& transform, const Color*) { draw(canvas, transform, outline); });
+                if(paint.applyPaint(state)) {
+                    draw(*state, lineTransform, outline);
                 }
             }
+        }
+    };
 
-            if(decoration & TextDecorationLineThrough) {
-                drawLine(-font.ascent() / 3.f - thickness / 2.f);
+    drawLines(TextDecorationUnderline);
+    drawLines(TextDecorationOverline);
+    auto isFirst = true; // the shadow is that of the first one of the fill and the stroke
+    for(auto phase : order) {
+        const auto isFill = phase == PaintPhase::Fill;
+        const auto& paint = isFill ? fill : stroke;
+        if((!isFill && phase != PaintPhase::Stroke) || !paint.isRenderable())
+            continue;
+        const auto outline = isFill ? nullptr : &fragment.element->strokeData();
+        auto draw = [&](Canvas& canvas, const Transform& glyphTransform, const Color* shadow) {
+            if(glyphs.hasColors())
+                glyphs.drawColors(canvas, outline, shadow ? shadow->alphaF() : paint.opacity(), shadow ? shadow->opaqueColor() : paint.color(), origin, glyphTransform);
+            else if(outline)
+                glyphs.stroke(canvas, *outline, origin, glyphTransform);
+            else {
+                glyphs.fill(canvas, origin, glyphTransform);
             }
+        };
+
+        Rect bounds(origin.x, origin.y - font.size(), fragment.width, font.size());
+        bounds.inflate(font.size() + (outline ? outline->lineWidth() * 2.f : 0.f));
+        if(std::exchange(isFirst, false))
+            drawShadows(bounds, transform, paint.opacity(), draw);
+        if(paint.applyPaint(state)) {
+            draw(*state, transform, nullptr);
         }
     }
 
-    newState.endGroup(blendInfo);
+    drawLines(TextDecorationLineThrough);
 }
 
 Rect SVGTextElement::boundingBox(bool includeStroke) const
 {
     auto boundingBox = Rect::Invalid;
     for(const auto& fragment : m_fragments) {
-        const auto& font = fragment.font;
+        const auto& font = fragment.glyphs.font();
         const auto& stroke = fragment.element->stroke();
-        auto fragmentTranform = Transform::rotated(fragment.angle, fragment.x, fragment.y) * fragment.lengthAdjustTransform;
         auto fragmentRect = Rect(fragment.x, fragment.y - font.ascent(), fragment.width, fragment.height);
         if(includeStroke && stroke.isRenderable())
             fragmentRect.inflate(fragment.element->strokeData().lineWidth() / 2.f);
-        boundingBox.unite(fragmentTranform.mapRect(fragmentRect));
+        for(const auto& shadow : fragment.element->shadows()) {
+            if(includeStroke) {
+                fragmentRect.inflate(std::max(std::abs(shadow.x), std::abs(shadow.y)) + shadow.blur * 1.5f);
+            }
+        }
+
+        boundingBox.unite(fragment.transform().mapRect(fragmentRect));
     }
 
     if(!boundingBox.isValid())

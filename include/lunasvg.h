@@ -279,6 +279,21 @@ class Rect;
 class Matrix;
 
 /**
+ * @brief Reads the images inside a document that lunasvg cannot read by itself (WebP and AVIF).
+ *
+ * @param closure The pointer given to `setImageLoader`.
+ * @param data The image file.
+ * @param length The size of the file in bytes.
+ * @return The image, or a null bitmap.
+ */
+using ImageLoader = Bitmap(*)(void* closure, const char* data, size_t length);
+
+/**
+ * @brief Sets the function that reads the images that lunasvg cannot. Without it, they are not shown.
+ */
+LUNASVG_API void setImageLoader(ImageLoader loader, void* closure);
+
+/**
  * @brief Represents a 2D axis-aligned bounding box.
  */
 class LUNASVG_API Box {
@@ -660,6 +675,8 @@ private:
 
 using ElementList = std::vector<Element>;
 
+class DocumentFonts;
+class SVGAnimations;
 class SVGRootElement;
 
 class LUNASVG_API Document {
@@ -689,9 +706,10 @@ public:
      * @brief Load an SVG document from a string with a specified length.
      * @param data The string containing the SVG data.
      * @param length The length of the string in bytes.
+     * @param isDark Whether who sees it prefers dark colors, which only some documents have.
      * @return A pointer to the loaded `Document`, or `nullptr` on failure.
      */
-    static std::unique_ptr<Document> loadFromData(const char* data, size_t length);
+    static std::unique_ptr<Document> loadFromData(const char* data, size_t length, bool isDark = false);
 
     /**
      * @brief Applies a CSS stylesheet to the document.
@@ -728,6 +746,33 @@ public:
      * @brief Updates the layout of the document if needed.
      */
     void updateLayout();
+
+    /**
+     * @brief Returns whether the document has animations. It starts as it is at second zero.
+     */
+    bool isAnimated() const { return m_animations != nullptr; }
+
+    /**
+     * @brief Moves the animations to a time.
+     * @param seconds The time since the start.
+     * @return Whether something changes afterwards.
+     */
+    bool setTime(double seconds);
+
+    /**
+     * @brief Returns whether some animation starts or stops with a click.
+     */
+    bool isClickable() const;
+
+    /**
+     * @brief Clicks a point of the document, at the time it is at.
+     */
+    void click(float x, float y);
+
+    /**
+     * @brief Leaves the animations as if nothing had been clicked.
+     */
+    void forgetClicks();
 
     /**
      * @brief Forces an immediate layout update.
@@ -781,9 +826,21 @@ private:
     Document& operator=(const Document&) = delete;
     SVGRootElement* rootElement(bool layoutIfNeeded = false) const;
     bool parse(const char* data, size_t length);
+    SVGAnimations* animations() const { return m_animations.get(); }
+    DocumentFonts* fonts() const { return m_fonts.get(); }
+    bool isDark() const { return m_isDark; }
+    std::unique_ptr<DocumentFonts> m_fonts; // after the elements, which use them, is gone
+    bool m_isDark = false;
     std::unique_ptr<SVGRootElement> m_rootElement;
+    std::unique_ptr<SVGAnimations> m_animations;
     friend class SVGURIReference;
+    friend class SVGLayoutState;
+    friend class SVGAnimations;
+    friend class HTMLElement;
     friend class SVGNode;
+    friend class SVGElement;
+    friend class SVGUseElement;
+    friend class SVGForeignObjectElement;
     friend class SVGImageElement;
 };
 

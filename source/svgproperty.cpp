@@ -1,4 +1,5 @@
 #include "svgproperty.h"
+#include "cssvalue.h"
 #include "svgelement.h"
 #include "svgparserutils.h"
 
@@ -60,6 +61,7 @@ PropertyID propertyid(const std::string_view& name)
         {"operator", PropertyID::Operator},
         {"order", PropertyID::Order},
         {"orient", PropertyID::Orient},
+        {"path", PropertyID::Path},
         {"pathLength", PropertyID::PathLength},
         {"patternContentUnits", PropertyID::PatternContentUnits},
         {"patternTransform", PropertyID::PatternTransform},
@@ -82,6 +84,7 @@ PropertyID propertyid(const std::string_view& name)
         {"ry", PropertyID::Ry},
         {"scale", PropertyID::Scale},
         {"seed", PropertyID::Seed},
+        {"side", PropertyID::Side},
         {"slope", PropertyID::Slope},
         {"specularConstant", PropertyID::SpecularConstant},
         {"specularExponent", PropertyID::SpecularExponent},
@@ -99,6 +102,7 @@ PropertyID propertyid(const std::string_view& name)
         {"transform", PropertyID::Transform},
         {"type", PropertyID::Type},
         {"values", PropertyID::Values},
+        {"vector-effect", PropertyID::Vector_Effect},
         {"viewBox", PropertyID::ViewBox},
         {"width", PropertyID::Width},
         {"x", PropertyID::X},
@@ -130,14 +134,47 @@ PropertyID csspropertyid(const std::string_view& name)
         std::string_view name;
         PropertyID value;
     } table[] = {
+        {"-webkit-backdrop-filter", PropertyID::Backdrop_Filter},
+        {"-webkit-mask", PropertyID::Mask},
+        {"-webkit-mask-image", PropertyID::Mask},
+        {"align-items", PropertyID::Align_Items},
+        {"align-self", PropertyID::Align_Self},
         {"alignment-baseline", PropertyID::Alignment_Baseline},
+        {"animation", PropertyID::Animation},
+        {"animation-delay", PropertyID::Animation_Delay},
+        {"animation-direction", PropertyID::Animation_Direction},
+        {"animation-duration", PropertyID::Animation_Duration},
+        {"animation-fill-mode", PropertyID::Animation_Fill_Mode},
+        {"animation-iteration-count", PropertyID::Animation_Iteration_Count},
+        {"animation-name", PropertyID::Animation_Name},
+        {"animation-play-state", PropertyID::Animation_Play_State},
+        {"animation-timing-function", PropertyID::Animation_Timing_Function},
+        {"backdrop-filter", PropertyID::Backdrop_Filter},
         {"background", PropertyID::Background_Color},
         {"background-color", PropertyID::Background_Color},
+        {"background-image", PropertyID::Background_Image},
         {"baseline-shift", PropertyID::Baseline_Shift},
+        {"border", PropertyID::Border},
+        {"border-bottom", PropertyID::Border_Bottom},
+        {"border-collapse", PropertyID::Border_Collapse},
+        {"border-left", PropertyID::Border_Left},
+        {"border-radius", PropertyID::Border_Radius},
+        {"border-right", PropertyID::Border_Right},
+        {"border-spacing", PropertyID::Border_Spacing},
+        {"border-top", PropertyID::Border_Top},
+        {"bottom", PropertyID::Css_Bottom},
+        {"box-shadow", PropertyID::Box_Shadow},
+        {"box-sizing", PropertyID::Box_Sizing},
         {"clip-path", PropertyID::Clip_Path},
         {"clip-rule", PropertyID::Clip_Rule},
         {"color", PropertyID::Color},
+        {"color-interpolation", PropertyID::Color_Interpolation},
         {"color-interpolation-filters", PropertyID::Color_Interpolation_Filters},
+        {"color-scheme", PropertyID::Color_Scheme},
+        {"column-gap", PropertyID::Column_Gap},
+        {"cx", PropertyID::Cx},
+        {"cy", PropertyID::Cy},
+        {"d", PropertyID::D},
         {"direction", PropertyID::Direction},
         {"display", PropertyID::Display},
         {"dominant-baseline", PropertyID::Dominant_Baseline},
@@ -145,27 +182,81 @@ PropertyID csspropertyid(const std::string_view& name)
         {"fill-opacity", PropertyID::Fill_Opacity},
         {"fill-rule", PropertyID::Fill_Rule},
         {"filter", PropertyID::Filter},
+        {"flex", PropertyID::Flex},
+        {"flex-direction", PropertyID::Flex_Direction},
+        {"flex-grow", PropertyID::Flex_Grow},
+        {"flex-shrink", PropertyID::Flex_Shrink},
+        {"flex-wrap", PropertyID::Flex_Wrap},
         {"flood-color", PropertyID::Flood_Color},
         {"flood-opacity", PropertyID::Flood_Opacity},
         {"font", PropertyID::Font},
         {"font-family", PropertyID::Font_Family},
+        {"font-feature-settings", PropertyID::Font_Feature_Settings},
+        {"font-kerning", PropertyID::Font_Kerning},
         {"font-size", PropertyID::Font_Size},
         {"font-style", PropertyID::Font_Style},
+        {"font-variant", PropertyID::Font_Variant},
+        {"font-variant-caps", PropertyID::Font_Variant_Caps},
+        {"font-variant-ligatures", PropertyID::Font_Variant_Ligatures},
+        {"font-variant-numeric", PropertyID::Font_Variant_Numeric},
         {"font-weight", PropertyID::Font_Weight},
+        {"gap", PropertyID::Gap},
+        {"grid-column-gap", PropertyID::Column_Gap},
+        {"grid-column-start", PropertyID::Grid_Column_Start},
+        {"grid-gap", PropertyID::Gap},
+        {"grid-row-gap", PropertyID::Row_Gap},
+        {"grid-row-start", PropertyID::Grid_Row_Start},
+        {"height", PropertyID::Css_Height},
+        {"inset", PropertyID::Inset},
         {"isolation", PropertyID::Isolation},
+        {"justify-content", PropertyID::Justify_Content},
+        {"left", PropertyID::Css_Left},
         {"letter-spacing", PropertyID::Letter_Spacing},
         {"lighting-color", PropertyID::Lighting_Color},
+        {"line-height", PropertyID::Line_Height},
+        {"list-style", PropertyID::List_Style},
+        {"list-style-type", PropertyID::List_Style},
+        {"margin", PropertyID::Margin},
+        {"margin-bottom", PropertyID::Margin_Bottom},
+        {"margin-left", PropertyID::Margin_Left},
+        {"margin-right", PropertyID::Margin_Right},
+        {"margin-top", PropertyID::Margin_Top},
         {"marker", PropertyID::Marker},
         {"marker-end", PropertyID::Marker_End},
         {"marker-mid", PropertyID::Marker_Mid},
         {"marker-start", PropertyID::Marker_Start},
         {"mask", PropertyID::Mask},
+        {"mask-image", PropertyID::Mask},
+        {"mask-mode", PropertyID::Mask_Mode},
         {"mask-type", PropertyID::Mask_Type},
+        {"max-height", PropertyID::Css_Max_Height},
+        {"max-width", PropertyID::Css_Max_Width},
+        {"min-height", PropertyID::Css_Min_Height},
+        {"min-width", PropertyID::Css_Min_Width},
         {"mix-blend-mode", PropertyID::Mix_Blend_Mode},
+        {"offset-distance", PropertyID::Offset_Distance},
+        {"offset-path", PropertyID::Offset_Path},
+        {"offset-rotate", PropertyID::Offset_Rotate},
         {"opacity", PropertyID::Opacity},
+        {"outline", PropertyID::Outline},
+        {"outline-offset", PropertyID::Outline_Offset},
         {"overflow", PropertyID::Overflow},
+        {"overflow-wrap", PropertyID::Overflow_Wrap},
+        {"padding", PropertyID::Padding},
+        {"padding-bottom", PropertyID::Padding_Bottom},
+        {"padding-left", PropertyID::Padding_Left},
+        {"padding-right", PropertyID::Padding_Right},
+        {"padding-top", PropertyID::Padding_Top},
         {"paint-order", PropertyID::Paint_Order},
         {"pointer-events", PropertyID::Pointer_Events},
+        {"position", PropertyID::Position},
+        {"r", PropertyID::R},
+        {"right", PropertyID::Css_Right},
+        {"rotate", PropertyID::Css_Rotate},
+        {"row-gap", PropertyID::Row_Gap},
+        {"rx", PropertyID::Rx},
+        {"ry", PropertyID::Ry},
+        {"scale", PropertyID::Css_Scale},
         {"stop-color", PropertyID::Stop_Color},
         {"stop-opacity", PropertyID::Stop_Opacity},
         {"stroke", PropertyID::Stroke},
@@ -176,17 +267,33 @@ PropertyID csspropertyid(const std::string_view& name)
         {"stroke-miterlimit", PropertyID::Stroke_Miterlimit},
         {"stroke-opacity", PropertyID::Stroke_Opacity},
         {"stroke-width", PropertyID::Stroke_Width},
+        {"text-align", PropertyID::Text_Align},
         {"text-anchor", PropertyID::Text_Anchor},
         {"text-decoration", PropertyID::Text_Decoration},
         {"text-decoration-line", PropertyID::Text_Decoration},
+        {"text-decoration-style", PropertyID::Text_Decoration_Style},
+        {"text-decoration-thickness", PropertyID::Text_Decoration_Thickness},
         {"text-orientation", PropertyID::Text_Orientation},
+        {"text-overflow", PropertyID::Text_Overflow},
+        {"text-shadow", PropertyID::Text_Shadow},
+        {"text-transform", PropertyID::Text_Transform},
+        {"top", PropertyID::Css_Top},
         {"transform", PropertyID::Transform},
         {"transform-box", PropertyID::Transform_Box},
         {"transform-origin", PropertyID::Transform_Origin},
+        {"translate", PropertyID::Css_Translate},
+        {"vector-effect", PropertyID::Vector_Effect},
+        {"vertical-align", PropertyID::Vertical_Align},
         {"visibility", PropertyID::Visibility},
         {"white-space", PropertyID::White_Space},
+        {"width", PropertyID::Css_Width},
+        {"word-break", PropertyID::Overflow_Wrap},
         {"word-spacing", PropertyID::Word_Spacing},
-        {"writing-mode", PropertyID::Writing_Mode}
+        {"word-wrap", PropertyID::Overflow_Wrap},
+        {"writing-mode", PropertyID::Writing_Mode},
+        {"x", PropertyID::X},
+        {"y", PropertyID::Y},
+        {"z-index", PropertyID::Z_Index}
     };
 
     auto it = std::lower_bound(table, std::end(table), name, [](const auto& item, const auto& name) { return item.name < name; });
@@ -306,6 +413,25 @@ bool Length::parse(std::string_view input, LengthNegativeMode mode)
 {
     float value = 0.f;
     stripLeadingAndTrailingSpaces(input);
+    if(!input.empty() && input.back() == ')') {
+        const auto math = CssMath::parse(input);
+        std::string text;
+        if(math == nullptr)
+            return false;
+        if(math->toString(text)) {
+            if(!parse(text, LengthNegativeMode::Allow))
+                return false;
+            m_value = mode == LengthNegativeMode::Forbid ? std::max(0.f, m_value) : m_value;
+            return true;
+        }
+
+        m_value = 0.f;
+        m_units = LengthUnits::Math;
+        m_math = math;
+        return true;
+    }
+
+    m_math.reset();
     if(!parseNumber(input, value))
         return false;
     if(value < 0.f && mode == LengthNegativeMode::Forbid)
@@ -317,10 +443,23 @@ bool Length::parse(std::string_view input, LengthNegativeMode mode)
     }
 
     constexpr auto dpi = 96.f;
-    if(input == "rem" || input == "Q" || input == "q" || input == "ch") {
-        m_units = input == "ch" ? LengthUnits::Em : input == "rem" ? LengthUnits::Rem : LengthUnits::Px;
-        m_value = input == "rem" ? value : input == "ch" ? value / 2.f : value * dpi / 101.6f;
+    if(input == "rem" || input == "Q" || input == "q") {
+        m_units = input == "rem" ? LengthUnits::Rem : LengthUnits::Px;
+        m_value = input == "rem" ? value : value * dpi / 101.6f;
         return true;
+    }
+
+    static const std::pair<std::string_view, LengthUnits> names[] = {
+        {"lh", LengthUnits::Lh}, {"rlh", LengthUnits::Rlh}, {"rex", LengthUnits::Rex}, {"ch", LengthUnits::Ch}, {"rch", LengthUnits::Rch}, {"ric", LengthUnits::Rem}, {"ic", LengthUnits::Em}, {"vw", LengthUnits::Vw}, {"vi", LengthUnits::Vw},
+        {"vh", LengthUnits::Vh}, {"vb", LengthUnits::Vh}, {"vmin", LengthUnits::Vmin}, {"vmax", LengthUnits::Vmax}
+    };
+
+    for(const auto& [name, units] : names) {
+        if(input == name) {
+            m_value = value;
+            m_units = units;
+            return true;
+        }
     }
 
     switch(input.front()) {
@@ -397,8 +536,33 @@ bool Length::parse(std::string_view input, LengthNegativeMode mode)
     return input.empty();
 }
 
+float Length::resolve(const std::function<float(const Length&)>& function) const
+{
+    return m_math ? m_math->evaluate(function) : function(*this);
+}
+
+Length Length::convert(const std::function<float(const Length&)>& function) const
+{
+    auto convertLength = [&](const Length& length) { return length.units() == LengthUnits::Percent ? length : Length(function(length), LengthUnits::Px); };
+    if(m_math == nullptr)
+        return convertLength(*this);
+    Length length(0.f, LengthUnits::Math);
+    length.m_math = m_math->convert(convertLength);
+    std::string text;
+    if(length.m_math->toString(text)) {
+        Length simple;
+        if(simple.parse(text, LengthNegativeMode::Allow)) {
+            return simple;
+        }
+    }
+
+    return length;
+}
+
 float LengthContext::valueForLength(const Length& length, LengthDirection direction) const
 {
+    if(length.math())
+        return length.resolve([&](const Length& part) { return valueForLength(part, direction); });
     if(length.units() == LengthUnits::Percent) {
         if(m_units == Units::UserSpaceOnUse)
             return length.value() * viewportDimension(direction) / 100.f;
@@ -407,8 +571,32 @@ float LengthContext::valueForLength(const Length& length, LengthDirection direct
 
     if(length.units() == LengthUnits::Rem)
         return length.value() * m_element->rootElement()->font_size();
+    if(length.units() == LengthUnits::Lh || length.units() == LengthUnits::Rlh) {
+        const auto element = length.units() == LengthUnits::Lh ? m_element : m_element->rootElement();
+        return length.value() * (element->line_height() >= 0.f ? element->line_height() : element->font().normalLineHeight());
+    }
+
+    if(length.units() >= LengthUnits::Vw) {
+        const auto root = m_element->rootElement();
+        auto size = root->currentViewportSize();
+        auto isKnown = [](const SVGLength& side) { return !side.isPercent() && side.value().units() < LengthUnits::Vw; };
+        if(isKnown(root->width()))
+            size.w = LengthContext(root).valueForLength(root->width());
+        if(isKnown(root->height()))
+            size.h = LengthContext(root).valueForLength(root->height());
+        const auto side = length.units() == LengthUnits::Vw ? size.w : length.units() == LengthUnits::Vh ? size.h
+            : length.units() == LengthUnits::Vmin ? std::min(size.w, size.h) : std::max(size.w, size.h);
+        return length.value() * side / 100.f;
+    }
+
+    if(length.units() == LengthUnits::Rex)
+        return length.value() * m_element->rootElement()->font().xHeight();
+    if(length.units() == LengthUnits::Rch)
+        return length.value() * m_element->rootElement()->font().digitWidth();
+    if(length.units() == LengthUnits::Ch)
+        return length.value() * m_element->font().digitWidth();
     if(length.units() == LengthUnits::Ex)
-        return length.value() * m_element->font_size() / 2.f;
+        return length.value() * m_element->font().xHeight();
     if(length.units() == LengthUnits::Em)
         return length.value() * m_element->font_size();
     return length.value();
@@ -429,7 +617,11 @@ float LengthContext::viewportDimension(LengthDirection direction) const
 
 bool SVGLength::parse(std::string_view input)
 {
-    return m_value.parse(input, m_negativeMode);
+    Length value;
+    if(!value.parse(input, m_negativeMode))
+        return false;
+    m_value = value;
+    return true;
 }
 
 bool SVGLengthList::parse(std::string_view input)
@@ -437,13 +629,15 @@ bool SVGLengthList::parse(std::string_view input)
     m_values.clear();
     while(!input.empty()) {
         size_t count = 0;
-        while(count < input.length() && input[count] != ',' && !IS_WS(input[count]))
-            ++count;
+        for(int depth = 0; count < input.length() && (depth > 0 || (input[count] != ',' && !IS_WS(input[count]))); ++count)
+            depth += input[count] == '(' ? 1 : input[count] == ')' ? -1 : 0;
         if(count == 0)
             break;
         Length value(0, LengthUnits::None);
-        if(!value.parse(input.substr(0, count), m_negativeMode))
+        if(!value.parse(input.substr(0, count), m_negativeMode)) {
+            m_values.clear();
             return false;
+        }
         input.remove_prefix(count);
         skipOptionalSpacesOrComma(input);
         m_values.push_back(value);
@@ -487,8 +681,11 @@ bool SVGNumberList::parse(std::string_view input)
     stripLeadingSpaces(input);
     while(!input.empty()) {
         float value = 0.f;
-        if(!parseNumber(input, value))
+        if(!parseNumber(input, value)) {
+            m_values.clear();
             return false;
+        }
+
         skipOptionalSpacesOrComma(input);
         m_values.push_back(value);
     }
@@ -629,12 +826,14 @@ static bool convertTransform(std::string_view input, std::string& output)
 
 bool SVGTransform::parse(std::string_view input)
 {
+    stripLeadingAndTrailingSpaces(input);
+    m_isSpecified = !input.empty() && input != "none";
     if(m_value.parse(input.data(), input.length()))
         return true;
     m_value = Transform::Identity;
     std::string converted;
-    stripLeadingAndTrailingSpaces(input);
-    return input == "none" || (convertTransform(input, converted) && m_value.parse(converted.data(), converted.length()));
+    m_isSpecified &= convertTransform(input, converted) && m_value.parse(converted.data(), converted.length());
+    return m_isSpecified || input == "none";
 }
 
 bool SVGPreserveAspectRatio::parse(std::string_view input)

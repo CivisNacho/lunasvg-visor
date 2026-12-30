@@ -35,6 +35,9 @@ public:
     // How far, in device pixels, an output pixel can depend on the input. Negative: on all of it.
     float reach(const FilterContext& context) const;
 
+    // Whether it can be computed in a space that is rotated or skewed.
+    bool worksInAnySpace() const;
+
     // Whether the pixels at the edge of the computed area come out different.
     bool dependsOnEdges() const;
 
@@ -83,8 +86,8 @@ public:
     // Filter for a list of the functions of CSS, such as blur(2px) drop-shadow(1px 1px 2px red). Null if it is not valid.
     static std::shared_ptr<SVGElement> createFromFunctions(SVGElement* element, std::string_view functions);
 
-    // Filter region in the user space of the element.
-    Rect filterRegion(const SVGElement* element) const;
+    // Filter region in the user space of the element, given what the filters before it cover.
+    Rect filterRegion(const SVGElement* element, const Rect& previous) const;
 
 private:
     SVGLength m_x;
@@ -97,20 +100,26 @@ private:
     float m_outset = -1.f;
 };
 
+// Blurs what is drawn in a canvas, and keeps what is seen in the visible part. Null if there is nothing in it.
+std::shared_ptr<Canvas> blurCanvas(const Canvas& source, const Rect& visible, float deviationX, float deviationY);
+
 // Turns the source into what has to be drawn over the backdrop to get the result of a blend mode.
 void mixWithBackdrop(Canvas& source, const Canvas& backdrop, const std::string& mode);
 
-// One application of a filter to an element: decides how much of the source has to be drawn, and turns it into the
+// One application of the filters of an element: decides how much of the source has to be drawn, and turns it into the
 // result.
 class SVGFilterOperation {
 public:
-    SVGFilterOperation(const SVGFilterElement* filter, const SVGRenderState& state, const Rect& visibleExtents);
+    SVGFilterOperation(const std::vector<const SVGFilterElement*>& filters, const SVGRenderState& state, const Rect& visibleExtents);
     ~SVGFilterOperation();
 
-    // Factor applied to the device space while filtering; below 1 when the region is too large to filter as is.
-    float scale() const { return m_scale; }
+    // From the user space of the element to the one where it is filtered, which is not the one of the device when the
+    // element is rotated or skewed, or when the region is too large to filter as is.
+    const Transform& transform() const { return m_transform; }
+    const Transform& toDevice() const { return m_toDevice; }
+    bool isDeviceSpace() const { return m_isDeviceSpace; }
 
-    // Area of the source that has to be drawn, already scaled.
+    // Area of the source that has to be drawn, in the space of the filter.
     const Rect& sourceExtents() const { return m_sourceExtents; }
 
     // Called with the source drawn in the canvas of the state. Returns the canvas with the result.
@@ -120,24 +129,27 @@ private:
     struct Node {
         const SVGFilterPrimitiveElement* element;
         std::vector<int> inputs;
-        // Subregion in user space.
+        // Subregion and region of its filter, in user space.
         Rect region;
-        // Part of the result, in device space, that has to be computed. Not valid when nothing uses it.
+        Rect filterRegion;
+        Units units;
+        // Part of the result, in the space of the filter, that has to be computed. Not valid when nothing uses it.
         Rect needed;
     };
 
-    void prepareContext(FilterContext& context, const Transform& transform) const;
+    void prepareContext(FilterContext& context, const Node& node) const;
 
     const SVGElement* m_element;
     std::vector<Node> m_nodes;
-    Units m_primitiveUnits;
-    Rect m_region;
     Rect m_bbox;
     Rect m_visibleExtents;
     // Area of all the steps, and the part of it where the source is drawn.
     Rect m_workExtents = Rect::Empty;
     Rect m_sourceExtents = Rect::Empty;
     float m_scale = 1.f;
+    Transform m_transform;
+    Transform m_toDevice;
+    bool m_isDeviceSpace = true;
 };
 
 } // namespace lunasvg

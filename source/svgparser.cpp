@@ -1,635 +1,17 @@
 #include "lunasvg.h"
 #include "svgelement.h"
+#include "cssparser.h"
+#include "cssfonts.h"
+#include "svganimation.h"
+#include "htmlelement.h"
 #include "svgparserutils.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <cassert>
 
 namespace lunasvg {
-
-struct SimpleSelector;
-
-using Selector = std::vector<SimpleSelector>;
-using SelectorList = std::vector<Selector>;
-
-struct AttributeSelector {
-    enum class MatchType {
-        None,
-        Equals,
-        Contains,
-        Includes,
-        StartsWith,
-        EndsWith,
-        DashEquals
-    };
-
-    MatchType matchType{MatchType::None};
-    PropertyID id{PropertyID::Unknown};
-    std::string value;
-};
-
-struct PseudoClassSelector {
-    enum class Type {
-        Unknown,
-        Empty,
-        Root,
-        Is,
-        Not,
-        FirstChild,
-        LastChild,
-        OnlyChild,
-        FirstOfType,
-        LastOfType,
-        OnlyOfType
-    };
-
-    Type type{Type::Unknown};
-    SelectorList subSelectors;
-};
-
-struct SimpleSelector {
-    enum class Combinator {
-        None,
-        Descendant,
-        Child,
-        DirectAdjacent,
-        InDirectAdjacent
-    };
-
-    explicit SimpleSelector(Combinator combinator) : combinator(combinator) {}
-
-    Combinator combinator{Combinator::Descendant};
-    ElementID id{ElementID::Star};
-    std::vector<AttributeSelector> attributeSelectors;
-    std::vector<PseudoClassSelector> pseudoClassSelectors;
-};
-
-struct Declaration {
-    int specificity;
-    PropertyID id;
-    std::string value;
-};
-
-using DeclarationList = std::vector<Declaration>;
-
-struct Rule {
-    SelectorList selectors;
-    DeclarationList declarations;
-};
-
-class RuleData {
-public:
-    RuleData(const Selector& selector, const DeclarationList& declarations, size_t specificity, size_t position)
-        : m_selector(selector), m_declarations(declarations), m_specificity(specificity), m_position(position)
-    {}
-
-    bool isLessThan(const RuleData& rule) const { return std::tie(m_specificity, m_position) < std::tie(rule.m_specificity, rule.m_position); }
-
-    const Selector& selector() const { return m_selector; }
-    const DeclarationList& declarations() const { return m_declarations; }
-    size_t specificity() const { return m_specificity; }
-    size_t position() const { return m_position; }
-
-    bool match(const SVGElement* element) const;
-
-private:
-    Selector m_selector;
-    DeclarationList m_declarations;
-    size_t m_specificity;
-    size_t m_position;
-};
-
-inline bool operator<(const RuleData& a, const RuleData& b) { return a.isLessThan(b); }
-
-using RuleDataList = std::vector<RuleData>;
-
-constexpr bool equals(const std::string_view& value, const std::string_view& subvalue)
-{
-    return value.compare(subvalue) == 0;
-}
-
-constexpr bool contains(const std::string_view& value, const std::string_view& subvalue)
-{
-    return value.find(subvalue) != std::string_view::npos;
-}
-
-constexpr bool includes(const std::string_view& value, const std::string_view& subvalue)
-{
-    if(subvalue.empty() || subvalue.length() > value.length())
-        return false;
-    std::string_view input(value);
-    while(!input.empty()) {
-        skipOptionalSpaces(input);
-        std::string_view start(input);
-        while(!input.empty() && !IS_WS(input.front()))
-            input.remove_prefix(1);
-        if(subvalue == start.substr(0, start.length() - input.length())) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-constexpr bool startswith(const std::string_view& value, const std::string_view& subvalue)
-{
-    if(subvalue.empty() || subvalue.length() > value.length())
-        return false;
-    return subvalue == value.substr(0, subvalue.size());
-}
-
-constexpr bool endswith(const std::string_view& value, const std::string_view& subvalue)
-{
-    if(subvalue.empty() || subvalue.length() > value.length())
-        return false;
-    return subvalue == value.substr(value.size() - subvalue.size(), subvalue.size());
-}
-
-constexpr bool dashequals(const std::string_view& value, const std::string_view& subvalue)
-{
-    if(startswith(value, subvalue))
-        return (value.length() == subvalue.length() || value.at(subvalue.length()) == '-');
-    return false;
-}
-
-static bool matchAttributeSelector(const AttributeSelector& selector, const SVGElement* element)
-{
-    const auto& value = element->getAttribute(selector.id);
-    if(selector.matchType == AttributeSelector::MatchType::None)
-        return !value.empty();
-    if(selector.matchType == AttributeSelector::MatchType::Equals)
-        return equals(value, selector.value);
-    if(selector.matchType == AttributeSelector::MatchType::Contains)
-        return contains(value, selector.value);
-    if(selector.matchType == AttributeSelector::MatchType::Includes)
-        return includes(value, selector.value);
-    if(selector.matchType == AttributeSelector::MatchType::StartsWith)
-        return startswith(value, selector.value);
-    if(selector.matchType == AttributeSelector::MatchType::EndsWith)
-        return endswith(value, selector.value);
-    if(selector.matchType == AttributeSelector::MatchType::DashEquals)
-        return dashequals(value, selector.value);
-    return false;
-}
-
-static bool matchSimpleSelector(const SimpleSelector& selector, const SVGElement* element);
-
-static bool matchPseudoClassSelector(const PseudoClassSelector& selector, const SVGElement* element)
-{
-    if(selector.type == PseudoClassSelector::Type::Empty)
-        return element->children().empty();
-    if(selector.type == PseudoClassSelector::Type::Root)
-        return element->isRootElement();
-    if(selector.type == PseudoClassSelector::Type::Is) {
-        for(const auto& subSelector : selector.subSelectors) {
-            for(const auto& simpleSelector : subSelector) {
-                if(!matchSimpleSelector(simpleSelector, element)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    if(selector.type == PseudoClassSelector::Type::Not) {
-        for(const auto& subSelector : selector.subSelectors) {
-            for(const auto& simpleSelector : subSelector) {
-                if(matchSimpleSelector(simpleSelector, element)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    if(selector.type == PseudoClassSelector::Type::FirstChild)
-        return !element->previousElement();
-    if(selector.type == PseudoClassSelector::Type::LastChild)
-        return !element->nextElement();
-    if(selector.type == PseudoClassSelector::Type::OnlyChild)
-        return !(element->previousElement() || element->nextElement());
-    if(selector.type == PseudoClassSelector::Type::FirstOfType) {
-        auto sibling = element->previousElement();
-        while(sibling) {
-            if(sibling->id() == element->id())
-                return false;
-            sibling = sibling->previousElement();
-        }
-
-        return true;
-    }
-
-    if(selector.type == PseudoClassSelector::Type::LastOfType) {
-        auto sibling = element->nextElement();
-        while(sibling) {
-            if(sibling->id() == element->id())
-                return false;
-            sibling = sibling->nextElement();
-        }
-
-        return true;
-    }
-
-    return false;
-}
-
-static bool matchSimpleSelector(const SimpleSelector& selector, const SVGElement* element)
-{
-    if(selector.id != ElementID::Star && selector.id != element->id())
-        return false;
-    for(const auto& sel : selector.attributeSelectors) {
-        if(!matchAttributeSelector(sel, element)) {
-            return false;
-        }
-    }
-
-    for(const auto& sel : selector.pseudoClassSelectors) {
-        if(!matchPseudoClassSelector(sel, element)) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-static bool matchSelector(const Selector& selector, const SVGElement* element)
-{
-    if(selector.empty())
-        return false;
-    auto it = selector.rbegin();
-    auto end = selector.rend();
-    if(!matchSimpleSelector(*it, element)) {
-        return false;
-    }
-
-    auto combinator = it->combinator;
-    ++it;
-
-    while(it != end) {
-        switch(combinator) {
-        case SimpleSelector::Combinator::Child:
-        case SimpleSelector::Combinator::Descendant:
-            element = element->parentElement();
-            break;
-        case SimpleSelector::Combinator::DirectAdjacent:
-        case SimpleSelector::Combinator::InDirectAdjacent:
-            element = element->previousElement();
-            break;
-        case SimpleSelector::Combinator::None:
-            assert(false);
-        }
-
-        if(element == nullptr)
-            return false;
-        if(matchSimpleSelector(*it, element)) {
-            combinator = it->combinator;
-            ++it;
-        } else if(combinator != SimpleSelector::Combinator::Descendant
-            && combinator != SimpleSelector::Combinator::InDirectAdjacent) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool RuleData::match(const SVGElement* element) const
-{
-    return matchSelector(m_selector, element);
-}
-
-constexpr bool IS_CSS_STARTNAMECHAR(int c) { return IS_ALPHA(c) || c == '_' || c == '-'; }
-constexpr bool IS_CSS_NAMECHAR(int c) { return IS_CSS_STARTNAMECHAR(c) || IS_NUM(c); }
-
-inline bool readCSSIdentifier(std::string_view& input, std::string& output)
-{
-    if(input.empty() || !IS_CSS_STARTNAMECHAR(input.front()))
-        return false;
-    output.clear();
-    do {
-        output.push_back(input.front());
-        input.remove_prefix(1);
-    } while(!input.empty() && IS_CSS_NAMECHAR(input.front()));
-    return true;
-}
-
-static bool parseTagSelector(std::string_view& input, SimpleSelector& simpleSelector)
-{
-    std::string name;
-    if(skipDelimiter(input, '*'))
-        simpleSelector.id = ElementID::Star;
-    else if(readCSSIdentifier(input, name))
-        simpleSelector.id = elementid(name);
-    else
-        return false;
-    return true;
-}
-
-static bool parseIdSelector(std::string_view& input, SimpleSelector& simpleSelector)
-{
-    AttributeSelector a;
-    a.id = PropertyID::Id;
-    a.matchType = AttributeSelector::MatchType::Equals;
-    if(!readCSSIdentifier(input, a.value))
-        return false;
-    simpleSelector.attributeSelectors.push_back(std::move(a));
-    return true;
-}
-
-static bool parseClassSelector(std::string_view& input, SimpleSelector& simpleSelector)
-{
-    AttributeSelector a;
-    a.id = PropertyID::Class;
-    a.matchType = AttributeSelector::MatchType::Includes;
-    if(!readCSSIdentifier(input, a.value))
-        return false;
-    simpleSelector.attributeSelectors.push_back(std::move(a));
-    return true;
-}
-
-static bool parseAttributeSelector(std::string_view& input, SimpleSelector& simpleSelector)
-{
-    std::string name;
-    skipOptionalSpaces(input);
-    if(!readCSSIdentifier(input, name))
-        return false;
-    AttributeSelector a;
-    a.id = propertyid(name);
-    a.matchType = AttributeSelector::MatchType::None;
-    if(skipDelimiter(input, '='))
-        a.matchType = AttributeSelector::MatchType::Equals;
-    else if(skipString(input, "*="))
-        a.matchType = AttributeSelector::MatchType::Contains;
-    else if(skipString(input, "~="))
-        a.matchType = AttributeSelector::MatchType::Includes;
-    else if(skipString(input, "^="))
-        a.matchType = AttributeSelector::MatchType::StartsWith;
-    else if(skipString(input, "$="))
-        a.matchType = AttributeSelector::MatchType::EndsWith;
-    else if(skipString(input, "|="))
-        a.matchType = AttributeSelector::MatchType::DashEquals;
-    if(a.matchType != AttributeSelector::MatchType::None) {
-        skipOptionalSpaces(input);
-        if(!readCSSIdentifier(input, a.value)) {
-            if(input.empty() || !(input.front() == '\"' || input.front() == '\''))
-                return false;
-            auto quote = input.front();
-            input.remove_prefix(1);
-            auto n = input.find(quote);
-            if(n == std::string_view::npos)
-                return false;
-            a.value.assign(input.substr(0, n));
-            input.remove_prefix(n + 1);
-        }
-    }
-
-    skipOptionalSpaces(input);
-    if(!skipDelimiter(input, ']'))
-        return false;
-    simpleSelector.attributeSelectors.push_back(std::move(a));
-    return true;
-}
-
-static bool parseSelectors(std::string_view& input, SelectorList& selectors);
-
-static bool parsePseudoClassSelector(std::string_view& input, SimpleSelector& simpleSelector)
-{
-    std::string name;
-    if(!readCSSIdentifier(input, name))
-        return false;
-    PseudoClassSelector selector;
-    if(name.compare("empty") == 0)
-        selector.type = PseudoClassSelector::Type::Empty;
-    else if(name.compare("root") == 0)
-        selector.type = PseudoClassSelector::Type::Root;
-    else if(name.compare("not") == 0)
-        selector.type = PseudoClassSelector::Type::Not;
-    else if(name.compare("first-child") == 0)
-        selector.type = PseudoClassSelector::Type::FirstChild;
-    else if(name.compare("last-child") == 0)
-        selector.type = PseudoClassSelector::Type::LastChild;
-    else if(name.compare("only-child") == 0)
-        selector.type = PseudoClassSelector::Type::OnlyChild;
-    else if(name.compare("first-of-type") == 0)
-        selector.type = PseudoClassSelector::Type::FirstOfType;
-    else if(name.compare("last-of-type") == 0)
-        selector.type = PseudoClassSelector::Type::LastOfType;
-    else if(name.compare("only-of-type") == 0)
-        selector.type = PseudoClassSelector::Type::OnlyOfType;
-    if(selector.type == PseudoClassSelector::Type::Is || selector.type == PseudoClassSelector::Type::Not) {
-        skipOptionalSpaces(input);
-        if(!skipDelimiter(input, '('))
-            return false;
-        skipOptionalSpaces(input);
-        if(!parseSelectors(input, selector.subSelectors))
-            return false;
-        skipOptionalSpaces(input);
-        if(!skipDelimiter(input, ')')) {
-            return false;
-        }
-    }
-
-    simpleSelector.pseudoClassSelectors.push_back(std::move(selector));
-    return true;
-}
-
-static bool parseSimpleSelector(std::string_view& input, SimpleSelector& simpleSelector, bool& failed)
-{
-    auto consumed = parseTagSelector(input, simpleSelector);
-    do {
-        if(skipDelimiter(input, '#'))
-            failed = !parseIdSelector(input, simpleSelector);
-        else if(skipDelimiter(input, '.'))
-            failed = !parseClassSelector(input, simpleSelector);
-        else if(skipDelimiter(input, '['))
-            failed = !parseAttributeSelector(input, simpleSelector);
-        else if(skipDelimiter(input, ':'))
-            failed = !parsePseudoClassSelector(input, simpleSelector);
-        else
-            break;
-        consumed = true;
-    } while(!failed);
-    return consumed && !failed;
-}
-
-static bool parseCombinator(std::string_view& input, SimpleSelector::Combinator& combinator)
-{
-    combinator = SimpleSelector::Combinator::None;
-    while(!input.empty() && IS_WS(input.front())) {
-        combinator = SimpleSelector::Combinator::Descendant;
-        input.remove_prefix(1);
-    }
-
-    if(skipDelimiterAndOptionalSpaces(input, '>'))
-        combinator = SimpleSelector::Combinator::Child;
-    else if(skipDelimiterAndOptionalSpaces(input, '+'))
-        combinator = SimpleSelector::Combinator::DirectAdjacent;
-    else if(skipDelimiterAndOptionalSpaces(input, '~'))
-        combinator = SimpleSelector::Combinator::InDirectAdjacent;
-    return combinator != SimpleSelector::Combinator::None;
-}
-
-static bool parseSelector(std::string_view& input, Selector& selector)
-{
-    auto combinator = SimpleSelector::Combinator::None;
-    do {
-        bool failed = false;
-        SimpleSelector simpleSelector(combinator);
-        if(!parseSimpleSelector(input, simpleSelector, failed))
-            return !failed && (combinator == SimpleSelector::Combinator::Descendant);
-        selector.push_back(std::move(simpleSelector));
-    } while(parseCombinator(input, combinator));
-    return true;
-}
-
-static bool parseSelectors(std::string_view& input, SelectorList& selectors)
-{
-    do {
-        Selector selector;
-        if(!parseSelector(input, selector))
-            return false;
-        selectors.push_back(std::move(selector));
-    } while(skipDelimiterAndOptionalSpaces(input, ','));
-    return true;
-}
-
-static bool parseDeclarations(std::string_view& input, DeclarationList& declarations)
-{
-    if(!skipDelimiter(input, '{'))
-        return false;
-    skipOptionalSpaces(input);
-    do {
-        std::string name;
-        if(!readCSSIdentifier(input, name))
-            return false;
-        skipOptionalSpaces(input);
-        if(!skipDelimiter(input, ':'))
-            return false;
-        skipOptionalSpaces(input);
-        std::string_view value(input);
-        while(!input.empty() && !(input.front() == '!' || input.front() == ';' || input.front() == '}'))
-            input.remove_prefix(1);
-        value.remove_suffix(input.length());
-        stripTrailingSpaces(value);
-
-        Declaration declaration;
-        declaration.specificity = 0x10;
-        declaration.id = csspropertyid(name);
-        declaration.value.assign(value);
-        if(skipDelimiter(input, '!')) {
-            skipOptionalSpaces(input);
-            if(!skipString(input, "important"))
-                return false;
-            declaration.specificity = 0x1000;
-        }
-
-        if(declaration.id != PropertyID::Unknown)
-            declarations.push_back(std::move(declaration));
-        skipOptionalSpacesOrDelimiter(input, ';');
-    } while(!input.empty() && input.front() != '}');
-    return skipDelimiter(input, '}');
-}
-
-static bool parseRule(std::string_view& input, Rule& rule)
-{
-    if(!parseSelectors(input, rule.selectors))
-        return false;
-    return parseDeclarations(input, rule.declarations);
-}
-
-static RuleDataList parseStyleSheet(std::string_view input)
-{
-    RuleDataList rules;
-    while(!input.empty()) {
-        skipOptionalSpaces(input);
-        if(skipDelimiter(input, '@')) {
-            int depth = 0;
-            while(!input.empty()) {
-                auto ch = input.front();
-                input.remove_prefix(1);
-                if(ch == ';' && depth == 0)
-                    break;
-                if(ch == '{') ++depth;
-                else if(ch == '}' && depth > 0) {
-                    if(depth == 1)
-                        break;
-                    --depth;
-                }
-            }
-
-            continue;
-        }
-
-        Rule rule;
-        if(!parseRule(input, rule))
-            break;
-        for(const auto& selector : rule.selectors) {
-            size_t specificity = 0;
-            for(const auto& simpleSelector : selector) {
-                specificity += (simpleSelector.id == ElementID::Star) ? 0x0 : 0x1;
-                for(const auto& attributeSelector : simpleSelector.attributeSelectors) {
-                    specificity += (attributeSelector.id == PropertyID::Id) ? 0x10000 : 0x100;
-                }
-            }
-
-            rules.emplace_back(selector, rule.declarations, specificity, rules.size());
-        }
-    }
-
-    return rules;
-}
-
-static SelectorList parseQuerySelectors(std::string_view input)
-{
-    SelectorList selectors;
-    stripLeadingAndTrailingSpaces(input);
-    if(!parseSelectors(input, selectors)
-        || !input.empty()) {
-        return SelectorList();
-    }
-
-    return selectors;
-}
-
-inline void parseInlineStyle(std::string_view input, SVGElement* element)
-{
-    std::string name;
-    skipOptionalSpaces(input);
-    while(readCSSIdentifier(input, name)) {
-        skipOptionalSpaces(input);
-        if(!skipDelimiter(input, ':'))
-            return;
-        std::string value;
-        while(!input.empty() && input.front() != ';') {
-            value.push_back(input.front());
-            input.remove_prefix(1);
-        }
-
-        auto specificity = 0x100;
-        if(auto n = value.find('!'); n != std::string::npos && value.find("important", n) != std::string::npos) {
-            value.resize(n);
-            specificity = 0x1000;
-        }
-
-        auto id = csspropertyid(name);
-        if(id != PropertyID::Unknown)
-            element->setAttribute(specificity, id, value);
-        skipOptionalSpacesOrDelimiter(input, ';');
-    }
-}
-
-inline void removeStyleComments(std::string& value)
-{
-    auto start = value.find("/*");
-    while(start != std::string::npos) {
-        auto end = value.find("*/", start + 2);
-        value.erase(start, end - start + 2);
-        start = value.find("/*");
-    }
-}
 
 inline bool decodeText(std::string_view input, std::string& output)
 {
@@ -773,17 +155,85 @@ inline bool isTextContainer(const SVGElement* element)
     return element && (element->id() == ElementID::Text || element->id() == ElementID::Tspan || element->id() == ElementID::TextPath);
 }
 
+inline bool isNumber(std::string_view input)
+{
+    return !input.empty() && input.length() < 6 && std::all_of(input.begin(), input.end(), [](char c) { return IS_NUM(c); });
+}
+
+// The style that the old attributes of HTML stand for, or an empty one.
+inline std::string htmlAttributeStyle(ElementID id, std::string_view name, const std::string& value)
+{
+    if(value.find_first_of(";{}") != std::string::npos)
+        return std::string();
+    const auto isCell = id == ElementID::HtmlTd || id == ElementID::HtmlTh;
+    const auto isTable = id == ElementID::HtmlTable;
+    if(name == "dir")
+        return "direction:" + value;
+    if(name == "align" && (value == "left" || value == "right" || value == "center")) {
+        if(!isTable)
+            return "text-align:" + value;
+        return value == "left" ? std::string() : value == "center" ? "margin-left:auto;margin-right:auto" : "margin-left:auto";
+    }
+
+    if(name == "valign" && (isCell || id == ElementID::HtmlTr))
+        return "vertical-align:" + value;
+    if(isCell && (name == "colspan" || name == "rowspan") && isNumber(value))
+        return (name == "colspan" ? "grid-column-start:span " : "grid-row-start:span ") + value;
+    if(name == "bgcolor")
+        return "background-color:" + value;
+    if((name == "width" || name == "height") && (isTable || isCell || id == ElementID::HtmlTr || id == ElementID::HtmlHr)) {
+        if(isNumber(value))
+            return std::string(name) + ':' + value + "px";
+        return isNumber(std::string_view(value).substr(0, value.length() - (value.empty() ? 0 : 1))) && value.back() == '%' ? std::string(name) + ':' + value : std::string();
+    }
+
+    if(isTable && name == "border" && isNumber(value))
+        return "border:" + value + "px outset gray";
+    if(isTable && name == "cellspacing" && isNumber(value))
+        return "border-spacing:" + value + "px";
+    if(id == ElementID::HtmlFont && name == "face")
+        return "font-family:" + value;
+    if(id == ElementID::HtmlFont && name == "size") {
+        static const char* const sizes[] = {"10px", "13px", "16px", "18px", "24px", "32px", "48px"};
+        if(value.length() == 1 && value[0] >= '1' && value[0] <= '7')
+            return std::string("font-size:") + sizes[value[0] - '1'];
+        if(value.length() == 2 && (value[0] == '+' || value[0] == '-') && value[1] >= '1' && value[1] <= '6')
+            return std::string("font-size:") + sizes[std::clamp(3 + (value[0] == '+' ? value[1] - '0' : '0' - value[1]), 1, 7) - 1];
+    }
+
+    return std::string();
+}
+
+inline bool isHtmlContainer(const SVGElement* element)
+{
+    return element && (element->id() == ElementID::ForeignObject || isHtmlElement(element->id()));
+}
+
+// The same name can be of SVG or of HTML, depending on where it is.
+static ElementID elementIdInside(const SVGElement* parent, const std::string& name, std::string_view* style = nullptr)
+{
+    if(isHtmlContainer(parent) && name != "svg" && name != "svg:svg" && name != "style")
+        return htmlelementid(name, style);
+    auto id = elementid(name);
+    if(id == ElementID::G && isTextContainer(parent) && (name == "a" || name == "svg:a"))
+        id = ElementID::Tspan; // a link in the middle of a text is part of it
+    return id;
+}
+
 bool Document::parse(const char* data, size_t length)
 {
+    constexpr int kMaxDepth = 400; // of the elements inside others, because they are laid out and drawn one inside another
+    int depth = 0;
     std::string expanded;
     std::string buffer;
     std::string styleSheet;
     SVGElement* currentElement = nullptr;
     int ignoring = 0;
+    std::map<const SVGElement*, std::string> cellStyles; // what the attributes of a table say of its cells
     auto handleText = [&](const std::string_view& text, bool in_cdata) {
         if(text.empty() || currentElement == nullptr || ignoring > 0)
             return;
-        if(currentElement->id() != ElementID::Text && currentElement->id() != ElementID::Tspan && currentElement->id() != ElementID::TextPath && currentElement->id() != ElementID::Style) {
+        if(!isTextContainer(currentElement) && !isHtmlContainer(currentElement) && currentElement->id() != ElementID::Style) {
             return;
         }
 
@@ -794,8 +244,11 @@ bool Document::parse(const char* data, size_t length)
         }
 
         if(currentElement->id() == ElementID::Style) {
-            removeStyleComments(buffer);
-            styleSheet.append(buffer);
+            const auto& type = currentElement->getAttribute(PropertyID::Type);
+            if(type.empty() || (type.length() == 8 && std::equal(type.begin(), type.end(), "text/css", [](char a, char b) { return (a | 32) == (b | 32); }))) {
+                removeStyleComments(buffer);
+                styleSheet.append(buffer);
+            }
         } else {
             auto node = std::make_unique<SVGTextNode>(this);
             node->setData(buffer);
@@ -848,12 +301,12 @@ bool Document::parse(const char* data, size_t length)
             if(skipString(input, "DOCTYPE")) {
                 while(!input.empty() && input.front() != '>') {
                     if(input.front() == '[') {
-                        int depth = 1;
+                        int brackets = 1;
                         input.remove_prefix(1);
                         const auto subset = input;
-                        while(!input.empty() && depth > 0) {
-                            if(input.front() == '[') ++depth;
-                            else if(input.front() == ']') --depth;
+                        while(!input.empty() && brackets > 0) {
+                            if(input.front() == '[') ++brackets;
+                            else if(input.front() == ']') --brackets;
                             input.remove_prefix(1);
                         }
 
@@ -883,12 +336,10 @@ bool Document::parse(const char* data, size_t length)
             if(!readIdentifier(input, buffer))
                 return false;
             if(ignoring == 0) {
-                auto id = elementid(buffer);
-                if(id == ElementID::G && currentElement->id() == ElementID::Tspan && (buffer == "a" || buffer == "svg:a"))
-                    id = ElementID::Tspan;
-                if(id != currentElement->id())
+                if(currentElement == nullptr || elementIdInside(currentElement->parentElement(), buffer) != currentElement->id())
                     return false;
                 currentElement = currentElement->parentElement();
+                --depth;
             } else {
                 --ignoring;
             }
@@ -902,14 +353,23 @@ bool Document::parse(const char* data, size_t length)
         if(!readIdentifier(input, buffer))
             return false;
         SVGElement* element = nullptr;
+        AnimationNode* animation = nullptr;
+        const auto childIndex = currentElement && ignoring == 0 ? currentElement->addChildIndex() : 1;
+        const auto animationName = std::string_view(buffer).substr(buffer.find(':') + 1); // all of it if there is no prefix
         if(ignoring > 0) {
+            if(animationName == "mpath" && m_animations)
+                animation = m_animations->addNode(animationName, nullptr);
             ++ignoring;
         } else {
-            auto id = elementid(buffer);
-            if(id == ElementID::G && isTextContainer(currentElement) && (buffer == "a" || buffer == "svg:a"))
-                id = ElementID::Tspan; // a link in the middle of a text is part of it
-            if(id == ElementID::Unknown) {
+            std::string_view style;
+            auto id = elementIdInside(currentElement, buffer, &style);
+            if(id == ElementID::Unknown || depth >= kMaxDepth) {
                 ignoring = 1;
+                if(currentElement && (animationName == "animate" || animationName == "set" || animationName == "animateTransform" || animationName == "animateMotion")) {
+                    if(m_animations == nullptr)
+                        m_animations = std::make_unique<SVGAnimations>(m_rootElement.get());
+                    animation = m_animations->addNode(animationName, currentElement);
+                }
             } else {
                 if(m_rootElement && currentElement == nullptr)
                     return false;
@@ -922,10 +382,34 @@ bool Document::parse(const char* data, size_t length)
                     auto child = SVGElement::create(this, id);
                     element = child.get();
                     currentElement->addChild(std::move(child));
+                    element->setChildIndex(childIndex);
+                    parseInlineStyle(style, element, 0);
+                    if(id == ElementID::HtmlUl || id == ElementID::HtmlOl) {
+                        // The lists inside other ones have no margins, and their marks are others.
+                        int level = 0;
+                        for(auto parent = element->parentElement(); parent && isHtmlElement(parent->id()); parent = parent->parentElement())
+                            level += parent->id() == ElementID::HtmlUl || parent->id() == ElementID::HtmlOl;
+                        if(level > 0)
+                            parseInlineStyle("margin:0", element, 0);
+                        if(id == ElementID::HtmlOl)
+                            parseInlineStyle("list-style:decimal", element, 0);
+                        else
+                            parseInlineStyle(level == 0 ? "list-style:disc" : level == 1 ? "list-style:circle" : "list-style:square", element, 0);
+                    } else if(id == ElementID::HtmlTd || id == ElementID::HtmlTh) {
+                        for(auto parent = element->parentElement(); parent && isHtmlElement(parent->id()); parent = parent->parentElement()) {
+                            if(parent->id() == ElementID::HtmlTable) {
+                                if(auto it = cellStyles.find(parent); it != cellStyles.end())
+                                    parseInlineStyle(it->second, element, 1);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
 
+        if(element)
+            element->setName(animationName);
         skipOptionalSpaces(input);
         while(readIdentifier(input, buffer)) {
             skipOptionalSpaces(input);
@@ -939,10 +423,40 @@ bool Document::parse(const char* data, size_t length)
             auto n = input.find(quote);
             if(n == std::string_view::npos)
                 return false;
+            if(animation) {
+                std::string value;
+                decodeText(input.substr(0, n), value);
+                const auto isReference = buffer == "href" || (buffer.length() > 5 && buffer.compare(buffer.length() - 5, 5, ":href") == 0);
+                animation->attributes[isReference ? ignoring > 1 ? "mpath" : "href" : buffer] = value;
+            }
+
             auto id = PropertyID::Unknown;
             if(element != nullptr)
                 id = propertyid(buffer);
+            if(isHtmlProperty(id))
+                id = PropertyID::Unknown;
+            constexpr size_t kMaxOther = 1024; // for the styles, that do not need the long ones
+            if(element && id == PropertyID::Unknown && n <= kMaxOther && (buffer.find(':') == std::string::npos || buffer == "xml:lang")) {
+                std::string value;
+                decodeText(input.substr(0, n), value);
+                element->setOtherAttribute(buffer, std::move(value));
+            }
+
+            if(element && element->id() == ElementID::HtmlImg && buffer == "src")
+                id = PropertyID::Href;
             const auto isPlainReference = buffer == "href";
+            if(element && isHtmlElement(element->id())) {
+                std::string value;
+                decodeText(input.substr(0, n), value);
+                parseInlineStyle(htmlAttributeStyle(element->id(), buffer, value), element, 1);
+                if(element->id() == ElementID::HtmlTable) {
+                    if(buffer == "border" && value != "0")
+                        cellStyles[element] += "border:1px inset gray;";
+                    else if(buffer == "cellpadding" && isNumber(value))
+                        cellStyles[element] += "padding:" + value + "px;";
+                }
+            }
+
             switch(id) { // these are only for CSS
             case PropertyID::Background_Color:
             case PropertyID::Font:
@@ -973,8 +487,11 @@ bool Document::parse(const char* data, size_t length)
         }
 
         if(skipDelimiter(input, '>')) {
-            if(element != nullptr)
+            if(element != nullptr) {
                 currentElement = element;
+                ++depth;
+            }
+
             continue;
         }
 
@@ -992,42 +509,64 @@ bool Document::parse(const char* data, size_t length)
     if(m_rootElement == nullptr || ignoring > 0 || !input.empty())
         return false;
     applyStyleSheet(styleSheet);
+    wrapDrawings(m_rootElement.get());
+    m_rootElement->applyVariables(SVGVariables(), false);
+
+    // The collections of icons are hidden in the pages, but as an image they are seen with their usual size.
+    if(m_rootElement->getAttribute(PropertyID::Display) == "none")
+        m_rootElement->replaceAttribute(PropertyID::Display, emptyString, false);
+    for(auto id : {PropertyID::Width, PropertyID::Height}) {
+        Length length;
+        if(length.parse(m_rootElement->getAttribute(id), LengthNegativeMode::Allow) && length.value() == 0.f) {
+            m_rootElement->replaceAttribute(id, "100%", false);
+        }
+    }
+
+    if(m_animations) {
+        m_animations->addFromNodes();
+        if(m_animations->isEmpty()) {
+            m_animations.reset();
+        }
+    }
+
     m_rootElement->build();
+    setTime(0.0);
     return true;
 }
 
 void Document::applyStyleSheet(const std::string& content)
 {
-    auto rules = parseStyleSheet(content);
-    if(!rules.empty()) {
-        std::sort(rules.begin(), rules.end());
-        m_rootElement->transverse([&rules](SVGElement* element) {
-            for(const auto& rule : rules) {
-                if(rule.match(element)) {
-                    for(const auto& declaration : rule.declarations()) {
-                        element->setAttribute(declaration.specificity, declaration.id, declaration.value);
-                    }
-                }
-            }
-        });
+    CssMedia media;
+    media.isDark = m_isDark;
+    LengthContext lengthContext(m_rootElement.get());
+    const auto& viewBox = m_rootElement->viewBox().value();
+    auto sideOf = [&](const SVGLength& length, float viewBoxSide, float defaultValue) {
+        const auto& value = length.value();
+        if(m_rootElement->hasAttribute(length.id()) && (value.units() == LengthUnits::None || value.units() == LengthUnits::Px || value.units() == LengthUnits::Em || value.units() == LengthUnits::Rem))
+            return lengthContext.valueForLength(length);
+        return viewBoxSide > 0.f ? viewBoxSide : defaultValue;
+    };
+
+    media.width = sideOf(m_rootElement->width(), viewBox.w, media.width);
+    media.height = sideOf(m_rootElement->height(), viewBox.h, media.height);
+    CssParser parser(media);
+    parser.parse(content);
+    for(auto& [name, rules] : parser.keyframes()) {
+        if(m_animations == nullptr)
+            m_animations = std::make_unique<SVGAnimations>(m_rootElement.get());
+        m_animations->setKeyframes(name, std::move(rules));
     }
+
+    for(const auto& descriptors : parser.fontFaces())
+        m_fonts->add(descriptors);
+    parser.apply(m_rootElement.get());
 }
 
 ElementList Document::querySelectorAll(const std::string& content) const
 {
-    auto selectors = parseQuerySelectors(content);
-    if(selectors.empty())
-        return ElementList();
     ElementList elements;
-    m_rootElement->transverse([&](SVGElement* element) {
-        for(const auto& selector : selectors) {
-            if(matchSelector(selector, element)) {
-                elements.push_back(element);
-                break;
-            }
-        }
-    });
-
+    for(auto element : querySelectors(m_rootElement.get(), content))
+        elements.push_back(element);
     return elements;
 }
 

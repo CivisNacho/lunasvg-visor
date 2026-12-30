@@ -1,4 +1,7 @@
 #include "svglayoutstate.h"
+#include "cssvalue.h"
+#include "cssfonts.h"
+#include "htmlelement.h"
 #include "svgelement.h"
 #include "svgparserutils.h"
 
@@ -24,48 +27,7 @@ static bool startsWithIgnoringCase(const std::string_view& input, const std::str
 
 static std::optional<Color> parseColorValue(std::string_view& input, const SVGLayoutState* state)
 {
-    if(startsWithIgnoringCase(input, "currentcolor")) {
-        input.remove_prefix(12);
-        return state->color();
-    }
-
-    // The current syntax of CSS, rgb(0 128 0 / 50%), in terms of the old one.
-    if(auto open = input.find('('), close = input.find(')'); open < close && close != std::string_view::npos
-        && (startsWithIgnoringCase(input, "rgb") || startsWithIgnoringCase(input, "hsl"))
-        && input.substr(open, close - open).find(',') == std::string_view::npos) {
-        std::string arguments;
-        int count = 0;
-        auto rest = input.substr(open + 1, close - open - 1);
-        while(skipOptionalSpaces(rest)) {
-            if(skipDelimiter(rest, '/'))
-                continue;
-            if(count++ > 0)
-                arguments += ',';
-            while(!rest.empty() && !IS_WS(rest.front()) && rest.front() != '/') {
-                arguments += rest.front();
-                rest.remove_prefix(1);
-            }
-
-            if(arguments.length() > 3 && arguments.compare(arguments.length() - 3, 3, "deg") == 0) {
-                arguments.resize(arguments.length() - 3);
-            }
-        }
-
-        const auto name = startsWithIgnoringCase(input, "rgb") ? "rgb" : "hsl";
-        const auto converted = name + std::string(count > 3 ? "a(" : "(") + arguments + ")";
-        plutovg_color_t color;
-        if(plutovg_color_parse(&color, converted.data(), converted.length()) == 0)
-            return std::nullopt;
-        input.remove_prefix(close + 1);
-        return Color(plutovg_color_to_argb32(&color));
-    }
-
-    plutovg_color_t color;
-    int length = plutovg_color_parse(&color, input.data(), input.length());
-    if(length == 0)
-        return std::nullopt;
-    input.remove_prefix(length);
-    return Color(plutovg_color_to_argb32(&color));
+    return readCssColor(input, state ? std::optional(state->color()) : std::nullopt, state && state->is_dark());
 }
 
 static Color parseColor(std::string_view input, const SVGLayoutState* state, const Color& defaultValue)
@@ -74,6 +36,22 @@ static Color parseColor(std::string_view input, const SVGLayoutState* state, con
     if(!color || !input.empty())
         color = defaultValue;
     return color.value();
+}
+
+std::optional<Color> parseCssColor(std::string_view input)
+{
+    stripLeadingAndTrailingSpaces(input);
+    if(startsWithIgnoringCase(input, "currentcolor"))
+        return std::nullopt;
+    auto color = parseColorValue(input, nullptr);
+    return input.empty() ? color : std::nullopt;
+}
+
+Color parseCssColor(std::string_view input, const Color& currentColor)
+{
+    if(startsWithIgnoringCase(input, "currentcolor"))
+        return currentColor;
+    return parseColor(input, nullptr, currentColor);
 }
 
 static Color parseColorOrNone(std::string_view input, const SVGLayoutState* state, const Color& defaultValue)
@@ -207,6 +185,51 @@ static Length parseLengthOrNormal(std::string_view input)
     return parseLength(input, LengthNegativeMode::Allow, Length(0, LengthUnits::None));
 }
 
+// The mode of the first mask. Other words are for the shorthand; in the property they make it invalid.
+static MaskMode parseMaskMode(std::string_view input, bool isShorthand)
+{
+    std::optional<MaskMode> mode;
+    for(auto item : splitCss(input, ',')) {
+        for(auto word : splitCss(item)) {
+            const auto isMode = word == "alpha" || word == "luminance" || word == "match-source";
+            if(!isMode && !isShorthand)
+                return MaskMode::MatchSource;
+            if(isMode && !mode) {
+                mode = word == "alpha" ? MaskMode::Alpha : word == "luminance" ? MaskMode::Luminance : MaskMode::MatchSource;
+            }
+        }
+    }
+
+    return mode.value_or(MaskMode::MatchSource);
+}
+
+static float lineHeightOf(const SVGLayoutState& state)
+{
+    return state.line_height() >= 0.f ? state.line_height() : state.font().normalLineHeight();
+}
+
+// The units of the whole document in the font of the root, which can't depend on itself.
+static float rootLength(const Length& length, const SVGLayoutState& state, float fontSize)
+{
+    if(length.units() == LengthUnits::Rem)
+        return length.value() * fontSize;
+    if(length.units() == LengthUnits::Rlh)
+        return length.value() * lineHeightOf(state);
+    if(length.units() == LengthUnits::Rex)
+        return length.value() * state.font().xHeight();
+    if(length.units() == LengthUnits::Rch)
+        return length.value() * state.font().digitWidth();
+    const auto root = state.element()->rootElement();
+    for(const auto side : {&root->width(), &root->height()}) {
+        const auto& value = side->value();
+        if(value.math() || (value.units() != LengthUnits::None && value.units() != LengthUnits::Px && value.units() != LengthUnits::Percent)) {
+            return state.font_size();
+        }
+    }
+
+    return LengthContext(root).valueForLength(length, LengthDirection::Diagonal);
+}
+
 static float parseFontSize(std::string_view input, const SVGLayoutState* state)
 {
     static const std::pair<std::string_view, float> names[] = {
@@ -224,13 +247,23 @@ static float parseFontSize(std::string_view input, const SVGLayoutState* state)
     if(input == "larger")
         return state->font_size() * 1.2f;
     auto length = parseLength(input, LengthNegativeMode::Forbid, Length(state->font_size(), LengthUnits::None));
-    if(length.units() == LengthUnits::Percent)
-        return length.value() * state->font_size() / 100.f;
-    if(length.units() == LengthUnits::Ex)
-        return length.value() * state->font_size() / 2.f;
-    if(length.units() == LengthUnits::Em)
-        return length.value() * state->font_size();
-    return length.value();
+    return length.resolve([&](const Length& part) {
+        if(part.units() == LengthUnits::Percent)
+            return part.value() * state->font_size() / 100.f;
+        if(part.units() == LengthUnits::Ex)
+            return part.value() * state->font().xHeight();
+        if(part.units() == LengthUnits::Ch)
+            return part.value() * state->font().digitWidth();
+        if(part.units() == LengthUnits::Em)
+            return part.value() * state->font_size();
+        if(part.units() == LengthUnits::Lh)
+            return part.value() * lineHeightOf(*state);
+        if(part.units() >= LengthUnits::Rem && state->element()->isRootElement())
+            return rootLength(part, *state, 16.f);
+        if(part.units() >= LengthUnits::Rem)
+            return LengthContext(state->element()).valueForLength(part, LengthDirection::Diagonal);
+        return part.value();
+    });
 }
 
 template<typename Enum, unsigned int N>
@@ -270,7 +303,9 @@ static Overflow parseOverflow(const std::string_view& input)
 {
     static const SVGEnumerationEntry<Overflow> entries[] = {
         {Overflow::Visible, "visible"},
-        {Overflow::Hidden, "hidden"}
+        {Overflow::Hidden, "hidden"},
+        {Overflow::Hidden, "scroll"},
+        {Overflow::Hidden, "clip"}
     };
 
     return parseEnumValue(input, entries, Overflow::Visible);
@@ -295,28 +330,48 @@ static PointerEvents parsePointerEvents(const std::string_view& input)
     return parseEnumValue(input, entries, PointerEvents::Auto);
 }
 
-static FontWeight parseFontWeight(const std::string_view& input)
+// Variable fonts allow any weight.
+static float parseFontWeight(std::string_view input, float parent)
 {
-    static const SVGEnumerationEntry<FontWeight> entries[] = {
-        {FontWeight::Normal, "normal"},
-        {FontWeight::Bold, "bold"},
-        {FontWeight::Bold, "bolder"},
-        {FontWeight::Normal, "lighter"},
-        {FontWeight::Normal, "100"},
-        {FontWeight::Normal, "200"},
-        {FontWeight::Normal, "300"},
-        {FontWeight::Normal, "400"},
-        {FontWeight::Normal, "500"},
-        {FontWeight::Bold, "600"},
-        {FontWeight::Bold, "700"},
-        {FontWeight::Bold, "800"},
-        {FontWeight::Bold, "900"}
+    if(input == "normal")
+        return 400.f;
+    if(input == "bold")
+        return 700.f;
+    if(input == "bolder")
+        return parent < 350.f ? 400.f : parent < 550.f ? 700.f : std::max(parent, 900.f);
+    if(input == "lighter")
+        return parent < 550.f ? std::min(parent, 100.f) : parent < 750.f ? 400.f : 700.f;
+    float value = 0.f;
+    return parseNumber(input, value) && input.empty() && value >= 1.f && value <= 1000.f ? value : parent;
+}
+
+// The groups say what is changed; it is left as it was if something is not valid.
+static int parseFontVariant(std::string_view input, int groups, int current)
+{
+    static const std::pair<std::string_view, int> names[] = {
+        {"small-caps", FontVariantSmallCaps}, {"all-small-caps", FontVariantSmallCaps | FontVariantAllSmallCaps},
+        {"lining-nums", FontVariantLining}, {"oldstyle-nums", FontVariantOldstyle}, {"proportional-nums", FontVariantProportional},
+        {"tabular-nums", FontVariantTabular}, {"diagonal-fractions", FontVariantDiagonal}, {"stacked-fractions", FontVariantStacked},
+        {"ordinal", FontVariantOrdinal}, {"slashed-zero", FontVariantSlashedZero}, {"none", FontVariantNoLigatures},
+        {"no-common-ligatures", FontVariantNoLigatures}, {"discretionary-ligatures", FontVariantDiscretionary},
+        {"common-ligatures", 0}, {"no-discretionary-ligatures", 0}, {"normal", 0}
     };
 
-    std::string_view number(input);
-    if(float value; parseNumber(number, value) && number.empty()) // variable fonts allow any weight
-        return value >= 600.f ? FontWeight::Bold : FontWeight::Normal;
-    return parseEnumValue(input, entries, FontWeight::Normal);
+    auto variant = 0;
+    for(auto word : splitCss(input)) {
+        const auto it = std::find_if(std::begin(names), std::end(names), [&](const auto& name) { return name.first == word; });
+        if(it == std::end(names) || (it->second & ~groups) || (it->second & variant))
+            return current;
+        variant |= it->second;
+    }
+
+    for(auto pair : {FontVariantLining | FontVariantOldstyle, FontVariantProportional | FontVariantTabular, FontVariantDiagonal | FontVariantStacked}) {
+        if((variant & pair) == pair) {
+            return current;
+        }
+    }
+
+    return (current & ~groups) | variant;
 }
 
 static PaintOrder parsePaintOrder(std::string_view input)
@@ -472,6 +527,33 @@ static TextAnchor parseTextAnchor(const std::string_view& input)
     return parseEnumValue(input, entries, TextAnchor::Start);
 }
 
+static TextAlign parseTextAlign(const std::string_view& input)
+{
+    static const SVGEnumerationEntry<TextAlign> entries[] = {
+        {TextAlign::Start, "start"},
+        {TextAlign::End, "end"},
+        {TextAlign::Left, "left"},
+        {TextAlign::Justify, "justify"},
+        {TextAlign::Center, "center"},
+        {TextAlign::Center, "-webkit-center"},
+        {TextAlign::Right, "right"}
+    };
+
+    return parseEnumValue(input, entries, TextAlign::Start);
+}
+
+static TextTransform parseTextTransform(const std::string_view& input)
+{
+    static const SVGEnumerationEntry<TextTransform> entries[] = {
+        {TextTransform::None, "none"},
+        {TextTransform::Uppercase, "uppercase"},
+        {TextTransform::Lowercase, "lowercase"},
+        {TextTransform::Capitalize, "capitalize"}
+    };
+
+    return parseEnumValue(input, entries, TextTransform::None);
+}
+
 static WhiteSpace parseWhiteSpace(const std::string_view& input)
 {
     static const SVGEnumerationEntry<WhiteSpace> entries[] = {
@@ -480,6 +562,7 @@ static WhiteSpace parseWhiteSpace(const std::string_view& input)
         {WhiteSpace::Default, "normal"},
         {WhiteSpace::Default, "nowrap"},
         {WhiteSpace::Default, "pre-line"},
+        {WhiteSpace::Preserve, "break-spaces"},
         {WhiteSpace::Preserve, "pre-wrap"},
         {WhiteSpace::Preserve, "pre"}
     };
@@ -552,23 +635,43 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
     , m_stroke_linejoin(parent.stroke_linejoin())
     , m_fill_rule(parent.fill_rule())
     , m_clip_rule(parent.clip_rule())
-    , m_font_weight(parent.font_weight())
+    , m_font_weight(parent.m_font_weight)
+    , m_font_variant(parent.font_variant())
+    , m_font_kerning(parent.font_kerning())
+    , m_font_feature_settings(parent.font_feature_settings())
     , m_font_style(parent.font_style())
     , m_dominant_baseline(parent.dominant_baseline())
     , m_text_anchor(parent.text_anchor())
     , m_white_space(parent.white_space())
+    , m_breaks_lines(parent.breaks_lines())
+    , m_keeps_newlines(parent.keeps_newlines())
+    , m_breaks_words(parent.breaks_words())
+    , m_text_align(parent.text_align())
+    , m_text_transform(parent.text_transform())
+    , m_line_height_number(parent.m_line_height_number)
+    , m_line_height(parent.m_line_height)
+    , m_list_style(parent.list_style())
     , m_writing_mode(parent.writing_mode())
     , m_text_orientation(parent.text_orientation())
     , m_direction(parent.direction())
     , m_visibility(parent.visibility())
-    , m_overflow(element->isRootElement() ? Overflow::Visible : Overflow::Hidden)
+    , m_overflow(element->isRootElement() || isHtmlElement(element->id()) ? Overflow::Visible : Overflow::Hidden)
     , m_pointer_events(parent.pointer_events())
+    , m_color_interpolation_linear(parent.color_interpolation_linear())
     , m_color_interpolation_filters_linear(parent.color_interpolation_filters_linear())
     , m_marker_start(parent.marker_start())
     , m_marker_mid(parent.marker_mid())
     , m_marker_end(parent.marker_end())
     , m_font_family(parent.font_family())
+    , m_is_dark(parent.is_dark())
 {
+    if(auto attribute = element->findAttribute(PropertyID::Color_Scheme)) {
+        m_is_dark = attribute->value() == "dark";
+        if(element->isRootElement() && m_is_dark) {
+            m_color = Color::White;
+        }
+    }
+
     // The rest of the colors can refer to this one.
     if(auto attribute = element->findAttribute(PropertyID::Color)) {
         std::string_view input(attribute->value());
@@ -597,6 +700,15 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
                 break;
             case PropertyID::Opacity:
                 m_opacity = parent.opacity();
+                break;
+            case PropertyID::Overflow:
+                m_overflow = parent.overflow();
+                break;
+            case PropertyID::Alignment_Baseline:
+                m_alignment_baseline = parent.alignment_baseline();
+                break;
+            case PropertyID::Baseline_Shift:
+                m_baseline_shit = parent.baseline_shit();
                 break;
             default:
                 break;
@@ -629,7 +741,8 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             m_paint_order = parsePaintOrder(input);
             break;
         case PropertyID::Text_Decoration:
-            m_text_decoration |= parseTextDecoration(input);
+            m_own_text_decoration = parseTextDecoration(input);
+            m_text_decoration |= m_own_text_decoration;
             break;
         case PropertyID::Stop_Color:
             m_stop_color = parseColor(input, this, Color::Black);
@@ -643,14 +756,17 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
         case PropertyID::Lighting_Color:
             m_lighting_color = parseColor(input, this, Color::White);
             break;
+        case PropertyID::Color_Interpolation:
+            m_color_interpolation_linear = input == "linearRGB";
+            break;
         case PropertyID::Color_Interpolation_Filters:
             m_color_interpolation_filters_linear = input.compare("sRGB") != 0;
             break;
         case PropertyID::Filter:
-            if(std::string id; parseUrlValue(input, id)) {
+            if(std::string id, value(input); parseUrlValue(input, id) && input.empty()) {
                 m_filter = id;
-            } else if(input != "none") {
-                m_filter_functions.assign(input);
+            } else if(value != "none") {
+                m_filter_functions = value;
             }
 
             break;
@@ -703,7 +819,28 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             m_clip_rule = parseFillRule(input);
             break;
         case PropertyID::Font_Weight:
-            m_font_weight = parseFontWeight(input);
+            m_font_weight = parseFontWeight(input, parent.m_font_weight);
+            break;
+        case PropertyID::Font_Variant:
+            m_font_variant = parseFontVariant(input, FontVariantCaps | FontVariantNumeric | FontVariantLigatures, m_font_variant);
+            break;
+        case PropertyID::Font_Variant_Caps:
+            m_font_variant = parseFontVariant(input, FontVariantCaps, m_font_variant);
+            break;
+        case PropertyID::Font_Variant_Numeric:
+            m_font_variant = parseFontVariant(input, FontVariantNumeric, m_font_variant);
+            break;
+        case PropertyID::Font_Variant_Ligatures:
+            m_font_variant = parseFontVariant(input, FontVariantLigatures, m_font_variant);
+            break;
+        case PropertyID::Font_Kerning:
+            m_font_kerning = input != "none";
+            break;
+        case PropertyID::Font_Feature_Settings:
+            if(input == "normal")
+                m_font_feature_settings.clear();
+            else
+                m_font_feature_settings.assign(input);
             break;
         case PropertyID::Font_Style:
             m_font_style = parseFontStyle(input);
@@ -712,7 +849,8 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             m_alignment_baseline = parseAlignmentBaseline(input);
             break;
         case PropertyID::Dominant_Baseline:
-            m_dominant_baseline = parseDominantBaseline(input);
+            if(input != "no-change")
+                m_dominant_baseline = parseDominantBaseline(input);
             break;
         case PropertyID::Direction:
             m_direction = parseDirection(input);
@@ -722,6 +860,20 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             break;
         case PropertyID::White_Space:
             m_white_space = parseWhiteSpace(input);
+            m_breaks_lines = input != "nowrap" && input != "pre";
+            m_keeps_newlines = input == "pre" || input == "pre-wrap" || input == "pre-line" || input == "break-spaces";
+            break;
+        case PropertyID::Overflow_Wrap:
+            m_breaks_words = input == "break-word" || input == "anywhere" || input == "break-all";
+            break;
+        case PropertyID::Text_Align:
+            m_text_align = parseTextAlign(input);
+            break;
+        case PropertyID::Text_Transform:
+            m_text_transform = parseTextTransform(input);
+            break;
+        case PropertyID::List_Style:
+            m_list_style.assign(input);
             break;
         case PropertyID::Writing_Mode:
             m_writing_mode = parseWritingMode(input);
@@ -736,7 +888,7 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             m_visibility = parseVisibility(input);
             break;
         case PropertyID::Overflow:
-            m_overflow = parseOverflow(input);
+            m_overflow = input == "auto" && isHtmlElement(m_element->id()) ? Overflow::Hidden : parseOverflow(input);
             break;
         case PropertyID::Pointer_Events:
             m_pointer_events = parsePointerEvents(input);
@@ -746,9 +898,22 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             break;
         case PropertyID::Mask:
             m_mask = parseUrl(input);
+            if(input.find("-gradient(") != std::string_view::npos)
+                m_mask_image.assign(input);
+            if(const auto mode = parseMaskMode(input.substr(input.rfind(')') + 1), true); mode != MaskMode::MatchSource)
+                m_mask_mode = mode;
+            break;
+        case PropertyID::Mask_Mode:
+            m_mask_mode = parseMaskMode(input, false);
             break;
         case PropertyID::Clip_Path:
             m_clip_path = parseUrl(input);
+            for(auto name : {"circle(", "ellipse(", "inset(", "polygon(", "path("}) {
+                if(m_clip_path.empty() && input.find(name) != std::string_view::npos) {
+                    m_clip_shape.assign(input);
+                }
+            }
+
             break;
         case PropertyID::Marker_Start:
             m_marker_start = parseUrl(input);
@@ -767,6 +932,38 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
         }
     }
 
+    // It depends on the size of the font.
+    if(auto attribute = element->findAttribute(PropertyID::Line_Height)) {
+        std::string_view input(attribute->value());
+        stripLeadingAndTrailingSpaces(input);
+        Length length;
+        if(input == "normal") {
+            m_line_height_number = m_line_height = -1.f;
+        } else if(input != "inherit" && length.parse(input, LengthNegativeMode::Forbid)) {
+            const auto isNumber = length.units() == LengthUnits::None;
+            const auto isPlain = isNumber && input.find_first_not_of("+.0123456789") == std::string_view::npos;
+            const auto inheritedHeight = lineHeightOf(*this);
+            m_line_height_number = isPlain ? length.value() : -1.f;
+            m_line_height = length.resolve([&](const Length& part) {
+                if(part.units() == LengthUnits::Percent)
+                    return part.value() * m_font_size / 100.f;
+                if(part.units() == LengthUnits::Em)
+                    return part.value() * m_font_size;
+                if(part.units() == LengthUnits::Ex)
+                    return part.value() * font().xHeight();
+                if(part.units() == LengthUnits::Ch)
+                    return part.value() * font().digitWidth();
+                if(part.units() == LengthUnits::Lh || (part.units() == LengthUnits::Rlh && element->isRootElement()))
+                    return part.value() * inheritedHeight;
+                if(part.units() >= LengthUnits::Rem && element->isRootElement())
+                    return rootLength(part, *this, m_font_size);
+                if(part.units() >= LengthUnits::Rem)
+                    return LengthContext(element).valueForLength(part, LengthDirection::Diagonal);
+                return part.value();
+            });
+        }
+    }
+
     if(m_fill_current)
         m_fill = Paint(m_fill.id(), m_color);
     if(m_stroke_current) {
@@ -776,34 +973,8 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
 
 Font SVGLayoutState::font() const
 {
-    auto bold = m_font_weight == FontWeight::Bold;
-    auto italic = m_font_style == FontStyle::Italic;
-
-    FontFace face;
-    std::string_view input(m_font_family);
-    while(!input.empty() && face.isNull()) {
-        auto family = input.substr(0, input.find(','));
-        input.remove_prefix(family.length());
-        if(!input.empty() && input.front() == ',')
-            input.remove_prefix(1);
-        stripLeadingAndTrailingSpaces(family);
-        if(!family.empty() && (family.front() == '\'' || family.front() == '"')) {
-            auto quote = family.front();
-            family.remove_prefix(1);
-            if(!family.empty() && family.back() == quote)
-                family.remove_suffix(1);
-            stripLeadingAndTrailingSpaces(family);
-        }
-
-        std::string font_family(family);
-        if(!font_family.empty()) {
-            face = fontFaceCache()->getFontFace(font_family, bold, italic);
-        }
-    }
-
-    if(face.isNull())
-        face = fontFaceCache()->getFontFace(emptyString, bold, italic);
-    return Font(face, m_font_size);
+    const auto source = std::make_shared<FontSource>(FontSource{m_font_family, m_font_weight, m_font_style == FontStyle::Italic, m_element ? m_element->document()->fonts() : nullptr});
+    return Font(source->findFace(), m_font_size, source);
 }
 
 } // namespace lunasvg

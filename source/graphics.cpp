@@ -1,4 +1,5 @@
 #include "graphics.h"
+#include "cssfonts.h"
 #include "lunasvg.h"
 
 #include <cfloat>
@@ -215,6 +216,63 @@ Path& Path::operator=(Path&& path)
     return *this;
 }
 
+PathMeasure::PathMeasure(const Path& path, const Transform& transform)
+{
+    // Its own copy, because the path of an element is shared.
+    auto copy = plutovg_path_clone(path.data());
+    plutovg_path_transform(copy, &transform.matrix());
+
+    // The curves are cut for a drawing of that size, so a tiny one is enlarged first.
+    plutovg_rect_t bounds;
+    plutovg_path_extents(copy, &bounds, false);
+    const auto size = std::max(bounds.w, bounds.h);
+    const auto scale = size > 0.f && size < 500.f ? 500.f / size : 1.f;
+    plutovg_matrix_t matrix = { scale, 0, 0, scale, 0, 0 };
+    plutovg_path_transform(copy, &matrix);
+    plutovg_path_traverse_flatten(copy, traverse, this);
+    plutovg_path_destroy(copy);
+    m_length /= scale;
+    m_current.scale(1.f / scale);
+    for(auto& segment : m_segments) {
+        segment.from.scale(1.f / scale);
+        segment.to.scale(1.f / scale);
+        segment.start /= scale;
+        segment.length /= scale;
+    }
+}
+
+void PathMeasure::traverse(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int)
+{
+    auto self = static_cast<PathMeasure*>(closure);
+    if(command == PLUTOVG_PATH_COMMAND_MOVE_TO) {
+        self->m_first = self->m_current = Point(points[0].x, points[0].y);
+        return;
+    }
+
+    const auto to = command == PLUTOVG_PATH_COMMAND_CLOSE ? self->m_first : Point(points[0].x, points[0].y);
+    const auto length = std::hypot(to.x - self->m_current.x, to.y - self->m_current.y);
+    if(length > 0.f) {
+        self->m_segments.push_back({self->m_current, to, self->m_length, length});
+        self->m_length += length;
+    }
+
+    self->m_current = to;
+}
+
+bool PathMeasure::pointAt(float distance, Point& point, float& angle) const
+{
+    if(m_segments.empty())
+        point = m_current;
+    if(m_segments.empty() || !(distance >= 0.f && distance <= m_length))
+        return false;
+    auto it = std::upper_bound(m_segments.begin(), m_segments.end(), distance, [](float value, const Segment& segment) { return value < segment.start; });
+    const auto& segment = *std::prev(it);
+    const auto t = std::min(1.f, (distance - segment.start) / segment.length);
+    point = Point(segment.from.x + (segment.to.x - segment.from.x) * t, segment.from.y + (segment.to.y - segment.from.y) * t);
+    angle = std::atan2(segment.to.y - segment.from.y, segment.to.x - segment.from.x);
+    return true;
+}
+
 void Path::moveTo(float x, float y)
 {
     plutovg_path_move_to(ensure(), x, y);
@@ -307,6 +365,13 @@ void Path::addRoundRect(const Rect& rect, const Size& radii)
 void Path::addRect(const Rect& rect)
 {
     addRect(rect.x, rect.y, rect.w, rect.h);
+}
+
+void Path::addPath(const Path& path, const Transform& transform)
+{
+    if(!path.isNull()) {
+        plutovg_path_add_path(ensure(), path.data(), &transform.matrix());
+    }
 }
 
 void Path::reset()
@@ -453,11 +518,45 @@ bool FontFaceCache::addFontFace(const std::string& family, bool bold, bool itali
     return !face.isNull();
 }
 
-FontFace FontFaceCache::getFontFace(const std::string& family, bool bold, bool italic) const
+FontFace FontFaceCache::getFontFace(const std::string& family, float weight, bool italic) const
 {
-    if(auto face = plutovg_font_face_cache_get(m_cache, family.data(), bold, italic)) {
-        return FontFace(face);
-    }
+    const auto bold = weight > 500.f; // as Windows chooses them
+    // The weights that are neither normal nor bold are in families of their own.
+    static const struct { float weight; const char* suffix; } suffixes[] = {
+        {100.f, " Thin"}, {200.f, " ExtraLight"}, {300.f, " Light"}, {500.f, " Medium"}, {600.f, " Semibold"}, {600.f, " SemiBold"}, {600.f, " Demi"}, {800.f, " ExtraBold"}, {900.f, " Black"}
+    };
+
+    auto find = [&](const std::string& name) {
+        if(!name.empty() && std::abs(weight - 400.f) > 50.f && std::abs(weight - 700.f) > 49.f) {
+            // The lighter ones come first for the light weights, and the bolder ones for the bold ones.
+            plutovg_font_face_t* best = nullptr;
+            auto distance = 1e4f;
+            for(const auto& item : suffixes) {
+                auto own = item.weight - weight;
+                if(weight < 400.f)
+                    own = own <= 0.f ? -own : own + 1000.f;
+                else if(weight > 550.f)
+                    own = own >= 0.f ? own : 1000.f - own;
+                else
+                    own = weight >= 500.f && own >= 0.f ? own : 1e4f;
+                if(own >= distance || (weight > 550.f && own >= 1000.f))
+                    continue;
+                if(auto face = plutovg_font_face_cache_get(m_cache, (name + item.suffix).data(), false, italic)) {
+                    best = face;
+                    distance = own;
+                }
+            }
+
+            if(best) {
+                return FontFace(best);
+            }
+        }
+
+        return FontFace(plutovg_font_face_cache_get(m_cache, name.data(), bold, italic));
+    };
+
+    if(auto face = find(family); !face.isNull())
+        return face;
 
     static const struct {
         const char* generic;
@@ -495,7 +594,7 @@ FontFace FontFaceCache::getFontFace(const std::string& family, bool bold, bool i
 
     for(auto value : generic_fallbacks) {
         if(value.generic == family || family.empty()) {
-            return FontFace(plutovg_font_face_cache_get(m_cache, value.fallback, bold, italic));
+            return find(value.fallback);
         }
     }
 
@@ -522,8 +621,8 @@ FontFaceCache* fontFaceCache()
     return &cache;
 }
 
-Font::Font(const FontFace& face, float size)
-    : m_face(face), m_size(size)
+Font::Font(const FontFace& face, float size, std::shared_ptr<const FontSource> source)
+    : m_face(face), m_size(size), m_source(std::move(source))
 {
     if(m_size > 0.f && !m_face.isNull()) {
         plutovg_font_face_get_metrics(m_face.get(), m_size, &m_ascent, &m_descent, &m_lineGap, nullptr);
@@ -538,17 +637,30 @@ float Font::xHeight() const
     return extents.h;
 }
 
-float Font::measureText(const std::u32string_view& text) const
+float Font::digitWidth() const
 {
+    float advance = m_size / 2.f;
     if(m_size > 0.f && !m_face.isNull())
-        return plutovg_font_face_text_extents(m_face.get(), m_size, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, nullptr);
-    return 0;
+        plutovg_font_face_get_glyph_metrics(m_face.get(), m_size, '0', &advance, nullptr, nullptr);
+    return advance;
 }
 
-Font Font::fontForCharacter(char32_t character, bool bold, bool italic) const
+float Font::normalLineHeight() const
+{
+    return std::round(m_ascent) + std::round(-m_descent) + std::max(0.f, std::round(m_lineGap));
+}
+
+Font Font::fontForCharacter(char32_t character, float weight, bool italic) const
 {
     if(m_face.isNull() || character <= 0x20 || character == 0xA0 || plutovg_font_face_has_glyph(m_face.get(), character))
         return *this;
+    // First the others of the list.
+    if(m_source) {
+        if(auto face = m_source->findFace(character); !face.isNull()) {
+            return Font(face, m_size, m_source);
+        }
+    }
+
     // From the most general to the ones for a single script. In the Chinese characters the shapes are those of simplified Chinese,
     // unless there is something else in the text that tells its language.
     static const char* const families[] = {
@@ -557,10 +669,35 @@ Font Font::fontForCharacter(char32_t character, bool bold, bool italic) const
         "Segoe UI Historic", "SimSun-ExtB"
     };
 
+    // Many italic fonts lack the letters of other scripts that the upright one has.
+    const auto find = [&](const char* family) {
+        for(auto isItalic : {italic, false}) {
+            auto face = fontFaceCache()->getFontFace(family, weight, isItalic);
+            if(!face.isNull() && plutovg_font_face_has_glyph(face.get(), character)) {
+                return Font(face, m_size);
+            }
+        }
+
+        return Font();
+    };
+
+    // The ones that browsers use for some scripts and symbols, although there are others before that have them.
+    static const struct { uint32_t first, last; const char* family; } preferred[] = {
+        {0x530, 0x58F, "Sylfaen"}, {0x590, 0x6FF, "Times New Roman"}, {0x780, 0x7BF, "MV Boli"}, {0xE00, 0xE7F, "Tahoma"}, {0x10A0, 0x10FF, "Sylfaen"},
+        {0x2190, 0x2BFF, "Segoe UI Symbol"}, {0xA980, 0xA9DF, "Javanese Text"}, {0x1F000, 0x1FAFF, "Segoe UI Symbol"}
+    };
+
+    for(const auto& range : preferred) {
+        if(character < range.first || character > range.last)
+            continue;
+        if(auto font = find(range.family); !font.isNull()) {
+            return font;
+        }
+    }
+
     for(auto family : families) {
-        auto face = fontFaceCache()->getFontFace(family, bold, italic);
-        if(!face.isNull() && plutovg_font_face_has_glyph(face.get(), character)) {
-            return Font(face, m_size);
+        if(auto font = find(family); !font.isNull()) {
+            return font;
         }
     }
 
@@ -665,66 +802,7 @@ void Canvas::strokePath(const Path& path, const StrokeData& strokeData, const Tr
     plutovg_canvas_stroke_path(m_canvas, path.data());
 }
 
-void Canvas::fillText(const std::u32string_view& text, const Font& font, const Point& origin, const Transform& transform)
-{
-    plutovg_canvas_set_matrix(m_canvas, &m_translation);
-    plutovg_canvas_transform(m_canvas, &transform.matrix());
-    plutovg_canvas_set_fill_rule(m_canvas, PLUTOVG_FILL_RULE_NON_ZERO);
-    plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_canvas_set_font(m_canvas, font.face().get(), font.size());
-    plutovg_canvas_fill_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
-}
-
 // The outlines of the glyphs end where they start, but plutovg leaves them open: that corner would have caps, not a join.
-static void traverseClosedGlyph(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int)
-{
-    auto path = static_cast<plutovg_path_t*>(closure);
-    switch(command) {
-    case PLUTOVG_PATH_COMMAND_MOVE_TO:
-        if(plutovg_path_get_elements(path, nullptr) > 0)
-            plutovg_path_close(path);
-        plutovg_path_move_to(path, points[0].x, points[0].y);
-        break;
-    case PLUTOVG_PATH_COMMAND_LINE_TO:
-        plutovg_path_line_to(path, points[0].x, points[0].y);
-        break;
-    case PLUTOVG_PATH_COMMAND_CUBIC_TO:
-        plutovg_path_cubic_to(path, points[0].x, points[0].y, points[1].x, points[1].y, points[2].x, points[2].y);
-        break;
-    case PLUTOVG_PATH_COMMAND_CLOSE:
-        plutovg_path_close(path);
-        break;
-    }
-}
-
-void Canvas::strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform)
-{
-    if(font.face().isNull() || font.size() <= 0.f)
-        return;
-    plutovg_canvas_set_matrix(m_canvas, &m_translation);
-    plutovg_canvas_transform(m_canvas, &transform.matrix());
-    plutovg_canvas_set_line_width(m_canvas, strokeData.lineWidth());
-    plutovg_canvas_set_miter_limit(m_canvas, strokeData.miterLimit());
-    plutovg_canvas_set_line_cap(m_canvas, static_cast<plutovg_line_cap_t>(strokeData.lineCap()));
-    plutovg_canvas_set_line_join(m_canvas, static_cast<plutovg_line_join_t>(strokeData.lineJoin()));
-    plutovg_canvas_set_dash_offset(m_canvas, strokeData.dashOffset());
-    plutovg_canvas_set_dash_array(m_canvas, strokeData.dashArray().data(), strokeData.dashArray().size());
-    plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_path_t* path = plutovg_path_create();
-    auto x = origin.x;
-    char32_t previous = 0;
-    for(auto codepoint : text) {
-        x += plutovg_font_face_get_kerning(font.face().get(), font.size(), previous, codepoint);
-        previous = codepoint;
-        x += plutovg_font_face_traverse_glyph_path(font.face().get(), font.size(), x, origin.y, codepoint, traverseClosedGlyph, path);
-    }
-
-    if(plutovg_path_get_elements(path, nullptr) > 0)
-        plutovg_path_close(path);
-    plutovg_canvas_stroke_path(m_canvas, path);
-    plutovg_path_destroy(path);
-}
-
 void Canvas::clipPath(const Path& path, FillRule clipRule, const Transform& transform)
 {
     plutovg_canvas_set_matrix(m_canvas, &m_translation);
@@ -864,9 +942,9 @@ void Canvas::drawImage(const Bitmap& image, const Rect& dstRect, const Rect& src
     drawSurface(image.surface(), srcRect, dstRect, transform, 1.f);
 }
 
-void Canvas::blendScaledCanvas(const Canvas& canvas, float scale, float opacity)
+void Canvas::blendCanvas(const Canvas& canvas, const Transform& transform, float opacity)
 {
-    drawSurface(canvas.surface(), Rect(0, 0, canvas.width(), canvas.height()), canvas.extents(), Transform::scaled(scale, scale), opacity);
+    drawSurface(canvas.surface(), Rect(0, 0, canvas.width(), canvas.height()), canvas.extents(), transform, opacity);
 }
 
 void Canvas::blendCanvas(const Canvas& canvas, BlendMode blendMode, float opacity)
@@ -898,8 +976,11 @@ int Canvas::height() const
     return plutovg_surface_get_height(m_surface);
 }
 
-void Canvas::convertToLuminanceMask()
+void Canvas::convertToLuminanceMask(bool linear)
 {
+    double levels[256];
+    for(int i = 0; i < 256; ++i)
+        levels[i] = !linear ? i : i <= 10 ? i / 12.92 : 255. * std::pow((i / 255. + 0.055) / 1.055, 2.4);
     auto width = plutovg_surface_get_width(m_surface);
     auto height = plutovg_surface_get_height(m_surface);
     auto stride = plutovg_surface_get_stride(m_surface);
@@ -918,7 +999,7 @@ void Canvas::convertToLuminanceMask()
                 b = (b * 255) / a;
             }
 
-            auto l = (r * 0.2125 + g * 0.7154 + b * 0.0721);
+            auto l = levels[std::min(r, 255u)] * 0.2125 + levels[std::min(g, 255u)] * 0.7154 + levels[std::min(b, 255u)] * 0.0721;
             pixels[x] = static_cast<uint32_t>(l * (a / 255.0)) << 24;
         }
     }

@@ -1,6 +1,8 @@
 #ifndef LUNASVG_SVGPROPERTY_H
 #define LUNASVG_SVGPROPERTY_H
 
+#include <functional>
+#include <memory>
 #include "graphics.h"
 
 #include <array>
@@ -9,7 +11,7 @@
 
 namespace lunasvg {
 
-enum class PropertyID : uint8_t {
+enum class PropertyID : uint16_t {
     Unknown = 0,
     Alignment_Baseline,
     Amplitude,
@@ -23,6 +25,7 @@ enum class PropertyID : uint8_t {
     ClipPathUnits,
     Clip_Rule,
     Color,
+    Color_Interpolation,
     Color_Interpolation_Filters,
     Cx,
     Cy,
@@ -48,6 +51,7 @@ enum class PropertyID : uint8_t {
     Font_Family,
     Font_Size,
     Font_Style,
+    Font_Variant,
     Font_Weight,
     Fr,
     Fx,
@@ -91,6 +95,7 @@ enum class PropertyID : uint8_t {
     Orient,
     Overflow,
     Paint_Order,
+    Path,
     PathLength,
     PatternContentUnits,
     PatternTransform,
@@ -114,6 +119,7 @@ enum class PropertyID : uint8_t {
     Ry,
     Scale,
     Seed,
+    Side,
     Slope,
     SpecularConstant,
     SpecularExponent,
@@ -146,6 +152,7 @@ enum class PropertyID : uint8_t {
     Transform_Origin,
     Type,
     Values,
+    Vector_Effect,
     ViewBox,
     Visibility,
     White_Space,
@@ -160,11 +167,97 @@ enum class PropertyID : uint8_t {
     Y1,
     Y2,
     YChannelSelector,
-    Z
+    Z,
+
+    Align_Items, // the first one of the layout of HTML, which are only for CSS
+    Border,
+    Border_Bottom,
+    Border_Left,
+    Border_Radius,
+    Border_Right,
+    Border_Top,
+    Border_Collapse,
+    Border_Spacing,
+    Box_Sizing,
+    Css_Height,
+    Css_Max_Width,
+    Css_Min_Height,
+    Css_Min_Width,
+    Css_Width,
+    Flex,
+    Flex_Direction,
+    Flex_Grow,
+    Flex_Shrink,
+    Backdrop_Filter,
+    Background_Image,
+    Outline,
+    Outline_Offset,
+    Text_Overflow,
+    Flex_Wrap,
+    Gap,
+    Justify_Content,
+    Line_Height,
+    List_Style,
+    Margin,
+    Margin_Bottom,
+    Margin_Left,
+    Margin_Right,
+    Margin_Top,
+    Overflow_Wrap,
+    Padding,
+    Padding_Bottom,
+    Padding_Left,
+    Padding_Right,
+    Padding_Top,
+    Text_Align,
+    Text_Transform,
+    Vertical_Align,
+    Align_Self,
+    Css_Bottom,
+    Box_Shadow,
+    Column_Gap,
+    Grid_Column_Start,
+    Row_Gap,
+    Grid_Row_Start,
+    Inset,
+    Css_Left,
+    Css_Max_Height,
+    Position,
+    Css_Right,
+    Text_Decoration_Style,
+    Text_Decoration_Thickness,
+    Text_Shadow,
+    Css_Top,
+    Z_Index,
+    Animation,
+    Animation_Delay,
+    Animation_Direction,
+    Animation_Duration,
+    Animation_Fill_Mode,
+    Animation_Iteration_Count,
+    Animation_Name,
+    Animation_Play_State,
+    Animation_Timing_Function,
+    Motion, // where an animation leaves an element
+    Offset_Distance,
+    Offset_Path,
+    Mask_Mode,
+    Font_Feature_Settings,
+    Font_Kerning,
+    Font_Variant_Caps,
+    Font_Variant_Ligatures,
+    Font_Variant_Numeric,
+    Offset_Rotate,
+    Color_Scheme,
+    Css_Rotate,
+    Css_Scale,
+    Css_Translate
 };
 
 PropertyID propertyid(const std::string_view& name);
 PropertyID csspropertyid(const std::string_view& name);
+
+constexpr bool isHtmlProperty(PropertyID id) { return id >= PropertyID::Align_Items; }
 
 class SVGElement;
 
@@ -221,6 +314,33 @@ enum class PaintPhase : uint8_t {
 
 using PaintOrder = std::array<PaintPhase, 3>;
 constexpr PaintOrder kDefaultPaintOrder = {PaintPhase::Fill, PaintPhase::Stroke, PaintPhase::Markers};
+
+// The forms of the letters and of the figures.
+enum FontVariant {
+    FontVariantSmallCaps = 1,
+    FontVariantAllSmallCaps = 2,
+    FontVariantCaps = 3,
+    FontVariantLining = 4,
+    FontVariantOldstyle = 8,
+    FontVariantProportional = 16,
+    FontVariantTabular = 32,
+    FontVariantDiagonal = 64,
+    FontVariantStacked = 128,
+    FontVariantOrdinal = 256,
+    FontVariantSlashedZero = 512,
+    FontVariantNumeric = 1020,
+    FontVariantNoLigatures = 1024,
+    FontVariantDiscretionary = 2048,
+    FontVariantLigatures = 3072
+};
+
+enum class TextDecorationStyle : uint8_t {
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy
+};
 
 enum TextDecoration {
     TextDecorationUnderline = 1,
@@ -308,6 +428,22 @@ enum class TextAnchor : uint8_t {
     End
 };
 
+enum class TextAlign : uint8_t {
+    Start,
+    End,
+    Left,
+    Center,
+    Right,
+    Justify
+};
+
+enum class TextTransform : uint8_t {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize
+};
+
 enum class WhiteSpace : uint8_t {
     Default,
     Preserve
@@ -326,6 +462,13 @@ enum class TextOrientation : uint8_t {
 enum class Direction : uint8_t {
     Ltr,
     Rtl
+};
+
+// Of the element that is masked.
+enum class MaskMode : uint8_t {
+    MatchSource,
+    Alpha,
+    Luminance
 };
 
 enum class MaskType : uint8_t {
@@ -395,7 +538,17 @@ enum class LengthUnits : uint8_t {
     Px,
     Em,
     Ex,
-    Rem
+    Ch,
+    Rem,
+    Lh,
+    Rlh,
+    Rex,
+    Rch,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+    Math // an expression of several units
 };
 
 enum class LengthDirection : uint8_t {
@@ -409,6 +562,8 @@ enum class LengthNegativeMode : uint8_t {
     Forbid
 };
 
+class CssMath;
+
 class Length {
 public:
     Length() = default;
@@ -421,9 +576,18 @@ public:
 
     bool parse(std::string_view input, LengthNegativeMode mode);
 
+    const CssMath* math() const { return m_math.get(); }
+
+    // Its value if every length of the expression, or this one if there is none, is given by a function.
+    float resolve(const std::function<float(const Length&)>& function) const;
+
+    // In pixels, but for the percentages.
+    Length convert(const std::function<float(const Length&)>& function) const;
+
 private:
     float m_value = 0.f;
     LengthUnits m_units = LengthUnits::None;
+    std::shared_ptr<const CssMath> m_math;
 };
 
 class SVGLength final : public SVGProperty {
@@ -612,8 +776,12 @@ public:
     const Transform& value() const { return m_value; }
     bool parse(std::string_view input) final;
 
+    // Neither missing, nor none, nor wrong: otherwise a gradient takes the one of the gradient it refers to.
+    bool isSpecified() const { return m_isSpecified; }
+
 private:
     Transform m_value;
+    bool m_isSpecified = false;
 };
 
 class SVGPreserveAspectRatio final : public SVGProperty {

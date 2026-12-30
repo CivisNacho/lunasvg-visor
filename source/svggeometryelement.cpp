@@ -23,6 +23,29 @@ SVGGeometryElement::SVGGeometryElement(Document* document, ElementID id)
 {
 }
 
+Transform SVGGeometryElement::strokeTransform() const
+{
+    auto transform = localTransform();
+    for(auto parent = parentElement(); parent; parent = parent->parentElement())
+        transform.postMultiply(parent->localTransform());
+    return transform;
+}
+
+void SVGGeometryElement::strokeShape(Canvas& canvas, const Transform& transform, const StrokeData& strokeData) const
+{
+    if(!m_hasFixedStroke) {
+        canvas.strokePath(m_path, strokeData, transform);
+        return;
+    }
+
+    const auto shapeTransform = strokeTransform();
+    if(shapeTransform.xScale() <= 0.f || shapeTransform.yScale() <= 0.f)
+        return;
+    Path path;
+    path.addPath(m_path, shapeTransform);
+    canvas.strokePath(path, strokeData, transform * shapeTransform.inverse());
+}
+
 Rect SVGGeometryElement::strokeBoundingBox() const
 {
     auto strokeBoundingBox = fillBoundingBox();
@@ -35,7 +58,14 @@ Rect SVGGeometryElement::strokeBoundingBox() const
             joinLimit *= m_strokeData.miterLimit();
         }
 
-        strokeBoundingBox.inflate(std::max(capLimit, joinLimit));
+        auto limit = std::max(capLimit, joinLimit);
+        if(m_hasFixedStroke) {
+            const auto transform = strokeTransform();
+            const auto scale = std::min(transform.xScale(), transform.yScale());
+            limit = scale > 0.f ? limit / scale : 0.f;
+        }
+
+        strokeBoundingBox.inflate(limit);
     }
 
     for(const auto& markerPosition : m_markerPositions)
@@ -49,8 +79,9 @@ void SVGGeometryElement::layoutElement(const SVGLayoutState& state)
     m_clip_rule = state.clip_rule();
     m_fill = getPaintServer(state.fill(), state.fill_opacity());
     m_stroke = getPaintServer(state.stroke(), state.stroke_opacity());
+    SVGGraphicsElement::layoutElement(state); // before the lengths, which depend on the font
     m_strokeData = getStrokeData(state);
-    SVGGraphicsElement::layoutElement(state);
+    m_hasFixedStroke = getAttribute(PropertyID::Vector_Effect) == "non-scaling-stroke";
 
     m_path.reset();
     m_markerPositions.clear();
@@ -171,7 +202,7 @@ void SVGGeometryElement::render(SVGRenderState& state) const
                 }
             } else if(phase == PaintPhase::Stroke) {
                 if(m_stroke.applyPaint(newState)) {
-                    newState->strokePath(m_path, m_strokeData, newState.currentTransform());
+                    strokeShape(*newState, newState.currentTransform(), m_strokeData);
                 }
             } else {
                 for(const auto& markerPosition : m_markerPositions) {

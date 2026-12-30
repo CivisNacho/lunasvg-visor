@@ -2,5 +2,8 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(plutovg)
+find_dependency(harfbuzz CONFIG)
+find_dependency(SheenBidi CONFIG)
+find_dependency(WebP CONFIG)
 
 include("${CMAKE_CURRENT_LIST_DIR}/lunasvgTargets.cmake")

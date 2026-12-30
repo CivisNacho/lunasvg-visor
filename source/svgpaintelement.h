@@ -12,6 +12,9 @@ public:
     bool isPaintElement() const final { return true; }
 
     virtual bool applyPaint(SVGRenderState& state, float opacity) const = 0;
+
+    // The transform of a gradient or of a pattern of this element, around its transform-origin.
+    Transform aroundOrigin(const Transform& transform) const;
 };
 
 class SVGStopElement final : public SVGElement {
@@ -34,12 +37,17 @@ class SVGGradientElement : public SVGPaintElement, public SVGURIReference {
 public:
     SVGGradientElement(Document* document, ElementID id);
 
+    void layoutElement(const SVGLayoutState& state) final;
+
+    // If the colors are mixed in linear light.
+    bool isLinear() const { return m_isLinear; }
     const SVGTransform& gradientTransform() const { return m_gradientTransform; }
     const SVGEnumeration<Units>& gradientUnits() const { return m_gradientUnits; }
     const SVGEnumeration<SpreadMethod>& spreadMethod() const { return m_spreadMethod; }
     void collectGradientAttributes(SVGGradientAttributes& attributes) const;
 
 private:
+    bool m_isLinear = false;
     SVGTransform m_gradientTransform;
     SVGEnumeration<Units> m_gradientUnits;
     SVGEnumeration<SpreadMethod> m_spreadMethod;
@@ -49,7 +57,7 @@ class SVGGradientAttributes {
 public:
     SVGGradientAttributes() = default;
 
-    const Transform& gradientTransform() const { return m_gradientTransform->gradientTransform().value(); }
+    Transform gradientTransform() const { return m_gradientTransform->aroundOrigin(m_gradientTransform->gradientTransform().value()); }
     SpreadMethod spreadMethod() const { return m_spreadMethod->spreadMethod().value(); }
     Units gradientUnits() const { return m_gradientUnits->gradientUnits().value(); }
     const SVGGradientElement* gradientContentElement() const { return m_gradientContentElement; }
@@ -235,7 +243,7 @@ public:
     const SVGLength& y() const { return m_y->y(); }
     const SVGLength& width() const { return m_width->width(); }
     const SVGLength& height() const { return m_height->height(); }
-    const Transform& patternTransform() const { return m_patternTransform->patternTransform().value(); }
+    Transform patternTransform() const { return m_patternTransform->aroundOrigin(m_patternTransform->patternTransform().value()); }
     Units patternUnits() const { return m_patternUnits->patternUnits().value(); }
     Units patternContentUnits() const { return m_patternContentUnits->patternContentUnits().value(); }
     const Rect& viewBox() const { return m_viewBox->viewBox().value(); }
